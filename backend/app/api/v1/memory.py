@@ -26,6 +26,36 @@ class MemorySearchIn(BaseModel):
     layers: list[str] = Field(default_factory=list)  # core|episodic|semantic|procedural
 
 
+class MemoryAnswerIn(BaseModel):
+    query: str = Field(min_length=1, max_length=1000)
+    topK: int = Field(default=5, ge=1, le=20)
+
+
+@router.post("/answer")
+async def memory_answer(body: MemoryAnswerIn) -> dict:
+    """引用回答：只基于检索证据回答，引用可定位到 doc+chunk。
+
+    - mode=llm：GLM 带引用生成；无效引用 [n] 已剥离并在 invalidCitations 报告。
+    - mode=extractive：GLM key 未配置/调用失败，返回检索证据原文抽取（如实标注）。
+    - mode=refusal：知识库为空 / 无命中 / 证据分低于门槛 → answer=null 不编造。
+    """
+    rag = get_rag_service()
+    result = await rag.answer(body.query, top_k=body.topK)
+    return {
+        "query": result.query,
+        "answer": result.answer,
+        "mode": result.mode,
+        "refusal": result.refusal,
+        "citations": [{
+            "n": c.n, "chunkId": c.chunk_id, "docId": c.doc_id,
+            "docTitle": c.doc_title, "source": c.source,
+            "rerankScore": round(c.rerank_score, 6),
+        } for c in result.citations],
+        "invalidCitations": result.invalid_citations,
+        "degradedChannels": result.degraded_channels,
+    }
+
+
 @router.post("/search")
 async def memory_search(
     body: MemorySearchIn,

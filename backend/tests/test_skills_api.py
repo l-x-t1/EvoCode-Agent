@@ -271,6 +271,16 @@ async def test_propose_candidate_from_run_feedback_gate(app_client: AsyncClient,
     if not deps_available:
         pytest.skip("PG/Redis 未启动")
     factory = get_session_factory()
+    # 新契约（P2 自动发现）：无匹配 active 技能时才走 CREATE 分支——
+    # 显式停用遗留技能，保证本测试确定性落在 CREATE 路径
+    from app.core.enums import SkillStatus
+    from app.models.skill import Skill as SkillRow
+
+    async with factory() as session:
+        rows = list((await session.execute(select(SkillRow))).scalars().all())
+        for s in rows:
+            s.status = SkillStatus.DEPRECATED
+        await session.commit()
     # 造一个含失败步骤的 run
     async with factory() as session:
         user = await UsersRepository(session).get_or_create_dev_user("dev@evocode.local")

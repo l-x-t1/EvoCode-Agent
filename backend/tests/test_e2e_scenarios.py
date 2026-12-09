@@ -534,3 +534,84 @@ async def test_s12_compression_threshold(app_client: AsyncClient, deps_available
             if row is not None:
                 await session.delete(row)
                 await session.commit()
+
+
+# ── S13 Skill 自进化全链（P2）：自动发现→窗口注入→反馈候选→评估→审核发布→再复用 ──
+
+async def test_s13_skill_self_evolution_loop(app_client: AsyncClient, deps_available: bool):
+    if not deps_available:
+        pytest.skip("PG/Redis 未启动")
+    from app.models.skill import Skill as SkillModel
+
+    slug = f"b13-canary-{uuid.uuid4().hex[:8]}"
+    factory = get_session_factory()
+    # 1) 预置一个 active 技能（内容含三节结构 + 标记串）
+    async with factory() as session:
+        skill = SkillModel(
+            name="灰度金丝雀检查清单", slug=slug, description="上线前金丝雀灰度流量检查",
+            category="workflow", status="active", current_version="0.1.0")
+        session.add(skill)
+        await session.flush()
+        session.add(SkillVersion(
+            skill_id=skill.id, version="0.1.0", changelog="初始",
+            content="灰度检查清单已加载：上线先切 5% 流量，观察指标后再逐步放量",
+            source_type="manual",
+            created_at=_now(), updated_at=_now()))
+        await session.commit()
+        skill_id = skill.id
+
+    # 2) 创建任务（不传 skillIds → 自动发现）并真实执行到终态
+    async with OrchestratorPatch([
+        _plan_response(["按清单执行灰度上线"]),
+        resp({"action": "done", "summary": "已按清单完成灰度上线"}),
+        resp({"verdict": "pass", "summary": "通过"}),
+    ]) as orch:
+        r = await app_client.post("/api/v1/tasks", json={
+            "title": "执行灰度金丝雀上线",
+            "description": "参考灰度金丝雀检查清单完成上线并验证流量",
+        })
+        assert r.status_code == 201
+        run_id = await wait_run_created(app_client, r.json()["id"])
+        run = await wait_terminal(run_id)
+        assert str(getattr(run.status, "value", run.status)) == "completed"
+        task_id = r.json()["id"]
+        detail = (await app_client.get(f"/api/v1/tasks/{task_id}")).json()
+        assert skill_id in (detail.get("skillIds") or [])          # 自动发现已注入
+        # 3) 技能内容真实进入提示词（Executor 窗口 [引用 Skill] 段）
+        prompt_text = "\n".join(m.content for call in orch.fake.calls for m in call)
+        assert "灰度检查清单已加载" in prompt_text
+
+    # 4) 反馈候选：匹配到现有技能 → REVISE 候选 + 确定性评估（before/after）
+    from app.skills.service import SkillService
+
+    async with factory() as session:
+        cand = await SkillService(session).propose_candidate_from_run(run_id)
+        await session.commit()
+    assert cand.kind == "revise" and cand.skillId == skill_id
+    assert cand.status == "pending"
+    assert cand.evaluation is not None
+    assert cand.evaluation.suite == "structure-v1"
+    assert cand.evaluation.after > cand.evaluation.before >= 0.0
+
+    # 5) 审核发布（唯一发布路径）→ current_version 前移
+    r2 = await app_client.post(f"/api/v1/skills/candidates/{cand.id}/review",
+                               json={"decision": "approved", "comment": "S13 批准"})
+    assert r2.status_code == 200, r2.text
+    after = (await app_client.get(f"/api/v1/skills/{skill_id}")).json()
+    assert after["currentVersion"] == "0.1.1"
+    vs = (await app_client.get(f"/api/v1/skills/{skill_id}/versions")).json()["items"]
+    assert any(v["version"] == "0.1.1" and "灰度金丝雀" in v["content"] for v in vs)
+
+    # 6) 再复用：新任务再次自动匹配（版本更新后仍被发现）
+    async with OrchestratorPatch([
+        _plan_response(["再次按清单执行"]),
+        resp({"action": "done", "summary": "完成"}),
+        resp({"verdict": "pass", "summary": "通过"}),
+    ]) as orch:
+        r3 = await app_client.post("/api/v1/tasks", json={
+            "title": "金丝雀灰度第二次上线", "description": "按检查清单再走一次"})
+        run_id2 = await wait_run_created(app_client, r3.json()["id"])
+        run2 = await wait_terminal(run_id2)
+        assert str(getattr(run2.status, "value", run2.status)) == "completed"
+        detail2 = (await app_client.get(f"/api/v1/tasks/{r3.json()['id']}")).json()
+        assert skill_id in (detail2.get("skillIds") or [])

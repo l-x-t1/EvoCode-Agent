@@ -22,12 +22,13 @@ from app.core.enums import (
     CandidateKind,
     CandidateStatus,
     SkillSource,
+    SkillStatus,
 )
 from app.core.exceptions import BizException
 from app.core.response import ErrorCode
 from app.models.execution import ToolCall
 from app.models.skill import Skill, SkillCandidate, SkillEvaluation, SkillVersion
-from app.models.task import AgentRun, AgentTask, Plan, PlanStep, PlanStep
+from app.models.task import AgentRun, AgentTask, Plan, PlanStep
 from app.repositories.base import BaseRepository
 from app.schemas.skills import (
     DiffFileOut,
@@ -105,6 +106,43 @@ def _to_candidate_out(c: SkillCandidate) -> SkillCandidateOut:
     )
 
 
+def _skill_tokens(text: str) -> set[str]:
+    """轻量分词：拉丁/数字按词，CJK 按二字组（与 BM25 分词口径一致）。"""
+    import re
+
+    tokens: set[str] = set()
+    for raw in re.findall(r"[a-zA-Z0-9]+|[\u4e00-\u9fff]+", text.lower()):
+        if raw.isascii():
+            tokens.add(raw)
+        else:
+            tokens.update(raw[i:i + 2] for i in range(len(raw) - 1))
+            tokens.add(raw) if len(raw) == 1 else None
+    return tokens
+
+
+def _evaluate_content(content: str) -> float:
+    """候选内容确定性结构评估（suite=structure-v1）。
+
+    六个结构要素等权：适用场景/执行要点/注意事项三个必备节，
+    加上步骤条目密度、代码或示例、长度充分性。输出 0~1。
+    这是确定性可重复评估；LLM 语义评分待 GLM key（如实标注）。
+    """
+    if not content.strip():
+        return 0.0
+    score = 0.0
+    for section in ("适用场景", "执行要点", "注意事项"):
+        if section in content:
+            score += 1 / 6
+    bullets = sum(1 for line in content.splitlines() if line.strip().startswith(("-", "*", "1.", "2.", "3.")))
+    if bullets >= 3:
+        score += 1 / 6
+    if ("```" in content) or ("示例" in content) or ("代码" in content):
+        score += 1 / 6
+    if len(content) >= 200:
+        score += 1 / 6
+    return round(min(score, 1.0), 4)
+
+
 def _next_patch(version: str) -> str:
     parts = version.split(".")
     if len(parts) == 3 and parts[-1].isdigit():
@@ -167,6 +205,31 @@ class SkillService(BaseRepository):
             files=[DiffFileOut(path=f"{skill_id}.md", additions=additions,
                                deletions=deletions, patch="\n".join(diff[:3000]))],
         )
+
+    # ------------------------------------------------------------------ 技能发现（P2 自进化闭环：后续任务复用）
+    async def discover_skills(self, title: str, description: str, limit: int = 3) -> list[Skill]:
+        """按任务标题+描述对 active 技能做确定性关键词匹配（MVP）。
+
+        匹配口径：任务 token 与技能 name/description/category token 的
+        交集大小排序，交集为 0 不入选。显式 skillIds 永远优先于自动发现。
+        """
+        query = _skill_tokens(f"{title} {description}")
+        if not query:
+            return []
+        rows = list((await self.session.execute(
+            select(Skill).where(Skill.status == SkillStatus.ACTIVE)
+        )).scalars().all())
+        scored = []
+        for s in rows:
+            bag = _skill_tokens(f"{s.name} {s.description} {_v(s.category)}")
+            overlap = len(query & bag)
+            if overlap > 0:
+                scored.append((overlap, s))
+        scored.sort(key=lambda pair: -pair[0])
+        return [s for _, s in scored[:limit]]
+
+    async def discover_skill_ids(self, title: str, description: str, limit: int = 3) -> list[str]:
+        return [s.id for s in await self.discover_skills(title, description, limit)]
 
     # ------------------------------------------------------------------ 回滚
     async def rollback(self, skill_id: str, target_version: str, reason: str | None) -> SkillOut:
@@ -231,9 +294,32 @@ class SkillService(BaseRepository):
         c.reviewed_at = datetime.now(timezone.utc)
         if decision == "approved":
             if c.skill_id is None:
-                raise BizException(ErrorCode.CONFLICT,
-                                   "create 类候选缺 skill_id，无法发布", status_code=409)
-            skill = await self._require_skill(c.skill_id)
+                # CREATE 候选：批准即创建新技能（审核闸门不变：批准仍是唯一发布路径）。
+                # 名称取候选内容首行标题；slug 确定性派生 + 唯一后缀。
+                if _v(c.kind) != "create":
+                    raise BizException(ErrorCode.CONFLICT,
+                                       "候选缺 skill_id，无法发布", status_code=409)
+                import re as _re
+                import uuid as _uuid
+
+                from app.core.enums import SkillCategory, SkillStatus
+
+                name = next(
+                    (l.lstrip("# ").strip() for l in c.proposed_content.splitlines()
+                     if l.startswith("# ")), "未命名技能")[:120]
+                base = _re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "-",
+                               name.lower()).strip("-")[:80] or "skill"
+                slug = f"{base}-{_uuid.uuid4().hex[:8]}"
+                skill = Skill(
+                    name=name, slug=slug, description=c.summary[:300],
+                    category=SkillCategory.OTHER, status=SkillStatus.ACTIVE,
+                    current_version=c.proposed_version, evolutions=0,
+                )
+                self.session.add(skill)
+                await self.session.flush()
+                c.skill_id = skill.id
+            else:
+                skill = await self._require_skill(c.skill_id)
             v = SkillVersion(
                 skill_id=c.skill_id, version=c.proposed_version,
                 changelog=f"候选发布：{c.summary[:160]}" + (f"（{comment}）" if comment else ""),
@@ -273,15 +359,46 @@ class SkillService(BaseRepository):
         summary = (f"任务「{task.title}」执行反馈："
                    + (f"失败步骤：{'、'.join(failed)}；" if failed else "无失败步骤；")
                    + f"涉及工具：{'、'.join(f'{t.server}.{t.tool}' for t in tools) or '无'}")
+        proposed_content = (f"# {task.title}\n\n## 适用场景\n{task.description[:300]}\n\n"
+                            f"## 执行要点\n" + "\n".join(f"- {s.title}" for s in steps) +
+                            ("\n\n## 注意事项\n- " + "；".join(failed) if failed else ""))
+        # 自进化闭环（P2）：已有匹配技能 → REVISE 候选（挂到现有技能，评估含 before 基线）；
+        # 否则 CREATE 候选（审核批准时创建新技能）。评估均为确定性 structure-v1。
+        matches = await self.discover_skills(task.title, task.description, limit=1)
+        if matches:
+            skill = matches[0]
+            current = await self.session.execute(
+                select(SkillVersion).where(
+                    SkillVersion.skill_id == skill.id,
+                    SkillVersion.version == skill.current_version)
+            )
+            current_v = current.scalar_one_or_none()
+            kind = CandidateKind.REVISE
+            proposed_version = _next_patch(skill.current_version)
+            evaluation = {
+                "suite": "structure-v1",
+                "before": _evaluate_content(current_v.content) if current_v else 0.0,
+                "after": _evaluate_content(proposed_content),
+                "sampleSize": 1,
+            }
+        else:
+            skill = None
+            kind = CandidateKind.CREATE
+            proposed_version = "0.1.0"
+            evaluation = {
+                "suite": "structure-v1",
+                "before": 0.0,
+                "after": _evaluate_content(proposed_content),
+                "sampleSize": 1,
+            }
         c = SkillCandidate(
-            skill_id=None, kind=CandidateKind.CREATE,
-            proposed_version="0.1.0",
+            skill_id=skill.id if skill is not None else None,
+            kind=kind,
+            proposed_version=proposed_version,
             summary=summary[:500],
-            proposed_content=(f"# {task.title}\n\n## 适用场景\n{task.description[:300]}\n\n"
-                              f"## 执行要点\n" + "\n".join(f"- {s.title}" for s in steps) +
-                              ("\n\n## 注意事项\n- " + "；".join(failed) if failed else "")),
+            proposed_content=proposed_content,
             evidence_task_ids=[task.id],
-            evaluation=None,
+            evaluation=evaluation,
             status=CandidateStatus.PENDING,
         )
         self.session.add(c)

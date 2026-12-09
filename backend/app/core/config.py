@@ -76,8 +76,11 @@ class Settings(BaseSettings):
     MULTIMODAL_MAX_IMAGE_BYTES: int = 5_000_000
     MULTIMODAL_ALLOWED_MIME: str = "image/png,image/jpeg,image/webp"
 
-    # 向量库（P3 启用）
+    # 向量库（P3）：backend = file | chroma | auto；collection 即知识库隔离单位
+    RAG_VECTOR_STORE: str = "auto"
+    RAG_CHROMA_COLLECTION: str = "evocode_default"
     CHROMA_PERSIST_DIR: str = "./data/chroma"
+    RAG_ANSWER_MIN_SCORE: float = 0.02   # 引用回答的证据门槛（重排分低于此拒答）
 
     # CORS（逗号分隔）
     ALLOWED_ORIGINS: str = "http://localhost:5173"

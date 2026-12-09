@@ -172,14 +172,22 @@ class ContextManager:
             2000,
         )
 
-        # ── skill：引用的 Skill ──
-        from app.models.skill import Skill
+        # ── skill：引用的 Skill（名称行 + 内容摘录，让技能真实参与执行而非空壳引用）──
+        from app.models.skill import Skill, SkillVersion
 
         skill_lines = []
         for sid in (task.skill_ids or [])[:10]:
             skill = await self.session.get(Skill, sid)
-            if skill is not None:
-                skill_lines.append(f"- {skill.name}({skill.current_version})：{skill.description[:120]}")
+            if skill is None:
+                continue
+            skill_lines.append(f"- {skill.name}({skill.current_version})：{skill.description[:120]}")
+            cur = (await self.session.execute(
+                select(SkillVersion).where(
+                    SkillVersion.skill_id == sid,
+                    SkillVersion.version == skill.current_version)
+            )).scalar_one_or_none()
+            if cur is not None and cur.content.strip():
+                skill_lines.append("  内容摘录：" + cur.content[:1200].replace("\n", "\n  "))
         window.skill_text = "\n".join(skill_lines)
 
         # ── memory：core/episodic 层记忆（MVP：按 score 取前 5）──

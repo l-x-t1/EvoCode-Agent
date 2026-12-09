@@ -122,6 +122,16 @@ class TasksService:
                 logger.info("Idempotency-Key 重放：%s → %s", idempotency_key, existing.id)
                 return existing
 
+        if not skill_ids:
+            # Skill 自进化闭环（P2）：调用侧未显式指定技能时，按标题+描述自动发现
+            # active 技能并注入窗口（确定性关键词匹配；显式 skillIds 永远优先）
+            from app.skills.service import SkillService
+
+            skill_ids = await SkillService(session=self.session).discover_skill_ids(
+                title, description)
+            if skill_ids:
+                logger.info("任务自动匹配技能：%s → %s", title[:40], skill_ids)
+
         task = await self.tasks.create_task(
             user_id=user_id,
             title=title,
