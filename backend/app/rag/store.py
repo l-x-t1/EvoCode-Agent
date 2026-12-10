@@ -215,6 +215,8 @@ class ChromaVectorStore(VectorStore):
 class FileVectorStore(VectorStore):
     """JSON 文件持久化向量库（单进程 MVP；并发写由调用方保证）。"""
 
+    backend = "file"
+
     def __init__(self, data_dir: str | Path) -> None:
         self.dir = Path(data_dir)
         self.dir.mkdir(parents=True, exist_ok=True)

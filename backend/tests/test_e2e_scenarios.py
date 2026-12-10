@@ -615,3 +615,84 @@ async def test_s13_skill_self_evolution_loop(app_client: AsyncClient, deps_avail
         assert str(getattr(run2.status, "value", run2.status)) == "completed"
         detail2 = (await app_client.get(f"/api/v1/tasks/{r3.json()['id']}")).json()
         assert skill_id in (detail2.get("skillIds") or [])
+
+
+
+# ── S14 RAG 引用回答 + 拒答（P3：证据约束 / 无效引用拒绝 / 证据不足拒答）──
+
+async def test_s14_rag_answer_citation_and_refusal(app_client: AsyncClient, deps_available: bool,
+                                                   tmp_path, monkeypatch):
+    if not deps_available:
+        pytest.skip("PG/Redis 未启动")
+    reset_rag_service()
+    settings = get_settings()
+    old_dir, old_backend = settings.RAG_DATA_DIR, settings.RAG_VECTOR_STORE
+    settings.RAG_DATA_DIR = str(tmp_path)
+    settings.RAG_VECTOR_STORE = "file"     # E2E 固定 file 库（离线确定性）
+
+    # 离线确定性：stub LLM（不依赖真实 GLM key/网络；返回内容带 [1] 引用）
+    from app.llm.client import LLMResponse
+    from app.rag import service as rag_service_mod
+
+    class _StubLLM:
+        configured = True
+
+        async def chat(self, messages, **kwargs):
+            return LLMResponse(content="灰度发布先切 5% 流量观察 30 分钟 [1]。",
+                               model="stub", prompt_tokens=10, completion_tokens=8)
+
+    class _StubLLMInvalidCite:
+        configured = True
+
+        async def chat(self, messages, **kwargs):
+            return LLMResponse(content="结论 [99]（引用越界）与 [1]（有效）。",
+                               model="stub", prompt_tokens=10, completion_tokens=8)
+
+    monkeypatch.setattr(rag_service_mod, "get_llm_client", lambda: _StubLLM())
+    try:
+        from app.rag.service import RagService
+
+        svc = RagService()
+        await svc.import_document(
+            "b9-deploy.md",
+            "# 部署手册\n\n## 灰度发布\n\n灰度发布先切 5% 流量观察 30 分钟，错误率低于 0.1% 后放大。\n".encode("utf-8"))
+
+        # 1) 引用回答：mode=llm，引用定位到 doc+chunk
+        r = await app_client.post("/api/v1/memory/answer",
+                                  json={"query": "灰度发布流量怎么切", "topK": 3})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["mode"] == "llm" and body["answer"]
+        assert "[1]" in body["answer"]
+        assert body["citations"] and body["citations"][0]["docId"] == "b9-deploy"
+        assert body["citations"][0]["chunkId"].startswith("b9-deploy:")
+        assert body["citations"][0]["source"].startswith("b9-deploy.md")
+        assert body["invalidCitations"] == []
+
+        # 2) 无效引用拒绝：模型返回越界 [99] → 剥离并如实报告
+        monkeypatch.setattr(rag_service_mod, "get_llm_client", lambda: _StubLLMInvalidCite())
+        r2 = await app_client.post("/api/v1/memory/answer",
+                                   json={"query": "灰度发布流量怎么切", "topK": 3})
+        body2 = r2.json()
+        assert body2["mode"] == "llm"
+        assert body2["invalidCitations"] == [99]
+        assert "[99]" not in body2["answer"] and "[1]" in body2["answer"]
+
+        # 3) 证据不足拒答：与语料无关的问题 → answer=null，不编造
+        monkeypatch.setattr(rag_service_mod, "get_llm_client", lambda: _StubLLM())
+        r3 = await app_client.post("/api/v1/memory/answer",
+                                   json={"query": "红烧肉怎么做好吃", "topK": 3})
+        body3 = r3.json()
+        assert body3["mode"] == "refusal" and body3["answer"] is None
+        assert body3["refusal"]
+
+        # 4) 知识库为空拒答
+        await svc.delete_document("b9-deploy")
+        r4 = await app_client.post("/api/v1/memory/answer",
+                                   json={"query": "灰度发布", "topK": 3})
+        body4 = r4.json()
+        assert body4["mode"] == "refusal" and body4["answer"] is None
+        assert "知识库为空" in body4["refusal"]
+    finally:
+        settings.RAG_DATA_DIR, settings.RAG_VECTOR_STORE = old_dir, old_backend
+        reset_rag_service()

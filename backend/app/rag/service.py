@@ -154,12 +154,20 @@ class RagService:
         if not hits:
             return AnswerResult(query=query, answer=None, mode="refusal",
                                 refusal="未检索到相关证据，无法回答该问题")
-        best_score = hits[0].rerank_score or 0.0
-        if best_score < settings.RAG_ANSWER_MIN_SCORE:
-            return AnswerResult(query=query, answer=None, mode="refusal",
-                                refusal=(f"检索证据与问题相关性不足（最高重排分 {best_score:.4f} "
-                                         f"< 门槛 {settings.RAG_ANSWER_MIN_SCORE}），不予回答"),
-                                citations=self._citations(hits))
+        best = hits[0]
+        detail = best.meta.get("rerank", {})
+        # 证据门槛：词面证据（查询词覆盖/关键词命中/BM25）任一存在，
+        # 或绝对向量相似度达标；全无 → 明确拒答（不编造）。
+        lexical_evidence = (detail.get("coverage", 0) > 0 or detail.get("keywordHit", 0) > 0
+                            or detail.get("bm25Norm", 0) > 0)
+        vector_evidence = (best.vector_score or 0.0) >= settings.RAG_ANSWER_MIN_SIM
+        if not lexical_evidence and not vector_evidence:
+            return AnswerResult(
+                query=query, answer=None, mode="refusal",
+                refusal=(f"检索证据与问题相关性不足（词面证据 0，向量相似度 "
+                         f"{best.vector_score or 0.0:.3f} < {settings.RAG_ANSWER_MIN_SIM}），不予回答"),
+                citations=self._citations(hits),
+            )
 
         context_blocks = [
             f"[{i}] 来源: {h.source} | doc={h.doc_id} | chunk={h.chunk_id}\n{h.text}"
@@ -170,12 +178,12 @@ class RagService:
         client = get_llm_client()
         if not client.configured:
             # 抽取式回退：如实标注未走模型；引用仅指向真实检索到的 chunk
-            excerpt = hits[0].text[:600]
+            excerpt = best.text[:600]
             return AnswerResult(
                 query=query,
                 answer=(f"（未配置 GLM_API_KEY，以下为检索证据原文抽取，非模型生成）\n{excerpt}"),
                 mode="extractive", citations=citations,
-                degraded_channels=hits[0].meta.get("degradedChannels", []),
+                degraded_channels=best.meta.get("degradedChannels", []),
             )
         system = (
             "你是严谨的问答助手。只依据给定的编号证据回答问题；"
@@ -189,7 +197,7 @@ class RagService:
                                      temperature=0.2)
         except BizException as exc:
             logger.warning("引用回答 LLM 调用失败，回退抽取式: %s", exc)
-            excerpt = hits[0].text[:600]
+            excerpt = best.text[:600]
             return AnswerResult(
                 query=query,
                 answer=(f"（模型调用失败，以下为检索证据原文抽取，非模型生成）\n{excerpt}"),
@@ -208,7 +216,7 @@ class RagService:
         return AnswerResult(
             query=query, answer=answer_text.strip(), mode="llm",
             citations=cited, invalid_citations=invalid,
-            degraded_channels=hits[0].meta.get("degradedChannels", []),
+            degraded_channels=best.meta.get("degradedChannels", []),
         )
 
     def _citations(self, hits: list[RetrievedChunk]) -> list[AnswerCitation]:

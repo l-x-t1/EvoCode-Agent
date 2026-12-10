@@ -80,7 +80,7 @@ class Settings(BaseSettings):
     RAG_VECTOR_STORE: str = "auto"
     RAG_CHROMA_COLLECTION: str = "evocode_default"
     CHROMA_PERSIST_DIR: str = "./data/chroma"
-    RAG_ANSWER_MIN_SCORE: float = 0.02   # 引用回答的证据门槛（重排分低于此拒答）
+    RAG_ANSWER_MIN_SIM: float = 0.35   # 引用回答证据门槛：无词面证据时，向量相似度低于此则拒答
 
     # CORS（逗号分隔）
     ALLOWED_ORIGINS: str = "http://localhost:5173"

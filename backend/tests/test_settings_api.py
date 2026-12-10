@@ -1,6 +1,8 @@
-"""settings 域 API 测试（B8）：默认值形状 / PUT 回读 / 422 / 冒烟 / key 不泄露 / 501。"""
+"""settings 域 API 测试（B8 / P4）：默认值形状 / PUT 回读 / 422 / 冒烟 / key 不泄露 / MCP 真实 discover/call（演示 Server 真实子进程）。"""
 
 from __future__ import annotations
+
+from pathlib import Path
 
 import pytest
 import pytest_asyncio
@@ -186,9 +188,86 @@ async def test_key_masked_no_leak(app_client: AsyncClient, deps_available: bool)
     assert masked == "未配置" or masked.startswith("***")
 
 
-async def test_mcp_discover_501(app_client: AsyncClient, deps_available: bool):
+async def _put_mcp_server(app_client: AsyncClient, tmp_path, *, server_id: str = "srv-demo",
+                          command: str | None = None, transport: str = "stdio",
+                          enabled: bool = True) -> None:
+    """写入一个指向内置演示 Server 的 mcp 域配置。"""
+    import sys
+
+    demo = str(Path(__file__).resolve().parents[1] / "mcp_servers" / "filesystem_demo.py")
+    server = {
+        "id": server_id, "name": "演示文件服务", "transport": transport,
+        "commandOrUrl": command or sys.executable, "args": [demo],
+        "env": {"MCP_SANDBOX_DIR": str(tmp_path), "PYTHONIOENCODING": "utf-8"},
+        "enabled": enabled,
+    }
+    r = await app_client.put("/api/v1/settings/mcp", json={"servers": [server]})
+    assert r.status_code == 200, r.text
+
+
+async def test_mcp_discover_real_connection(app_client: AsyncClient, deps_available: bool,
+                                            tmp_path):
+    """真实工具发现：spawn 演示 Server → initialize → tools/list → 状态持久化。"""
     if not deps_available:
         pytest.skip("PG/Redis 未启动")
-    r = await app_client.post("/api/v1/settings/mcp/srv-1/discover")
+    await _put_mcp_server(app_client, tmp_path)
+    r = await app_client.post("/api/v1/settings/mcp/srv-demo/discover")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["ok"] is True and body["serverId"] == "srv-demo"
+    names = {t["name"] for t in body["tools"]}
+    assert {"list_files", "read_text", "echo"} <= names
+    # 状态与工具清单持久化到 settings KV
+    r2 = await app_client.get("/api/v1/settings/mcp")
+    srv = r2.json()["servers"][0]
+    assert srv["status"] == "connected"
+    assert {t["name"] for t in srv["tools"]} >= {"list_files", "read_text", "echo"}
+
+
+async def test_mcp_call_real_roundtrip(app_client: AsyncClient, deps_available: bool, tmp_path):
+    """真实工具调用：echo 回显 + list_files 列出沙箱文件。"""
+    if not deps_available:
+        pytest.skip("PG/Redis 未启动")
+    (tmp_path / "sample.txt").write_text("调用链路验证", encoding="utf-8")
+    await _put_mcp_server(app_client, tmp_path)
+    r = await app_client.post("/api/v1/settings/mcp/srv-demo/call",
+                              json={"name": "echo", "args": {"text": "mcp-call-ok"}})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["ok"] is True and body["isError"] is False
+    assert body["content"] == "mcp-call-ok"
+    r2 = await app_client.post("/api/v1/settings/mcp/srv-demo/call",
+                               json={"name": "list_files", "args": {}})
+    assert "sample.txt" in r2.json()["content"]
+
+
+async def test_mcp_discover_unknown_server_404(app_client: AsyncClient, deps_available: bool):
+    if not deps_available:
+        pytest.skip("PG/Redis 未启动")
+    r = await app_client.post("/api/v1/settings/mcp/no-such-srv/discover")
+    assert r.status_code == 404
+    assert r.json()["error"]["code"] == "not_found"
+
+
+async def test_mcp_call_unreachable_server_502(app_client: AsyncClient, deps_available: bool,
+                                               tmp_path):
+    """命令不存在 → 502 mcp_unavailable（连接失败如实报错）。"""
+    if not deps_available:
+        pytest.skip("PG/Redis 未启动")
+    await _put_mcp_server(app_client, tmp_path, server_id="srv-bad",
+                          command="definitely-not-a-real-command-xyz")
+    r = await app_client.post("/api/v1/settings/mcp/srv-bad/call",
+                              json={"name": "echo", "args": {"text": "x"}})
+    assert r.status_code == 502
+    assert r.json()["error"]["code"] == "mcp_unavailable"
+
+
+async def test_mcp_sse_transport_honest_501(app_client: AsyncClient, deps_available: bool,
+                                            tmp_path):
+    """仅实现 stdio；SSE 传输如实 501，不假装可用。"""
+    if not deps_available:
+        pytest.skip("PG/Redis 未启动")
+    await _put_mcp_server(app_client, tmp_path, server_id="srv-sse", transport="sse")
+    r = await app_client.post("/api/v1/settings/mcp/srv-sse/discover")
     assert r.status_code == 501
     assert r.json()["error"]["code"] == "mcp_unavailable"
