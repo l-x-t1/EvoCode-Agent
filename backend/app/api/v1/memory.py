@@ -2,12 +2,14 @@
 
 B6：混合检索 RAG 文档语料（向量+BM25+RRF）并融合 memory_items 关键词命中；
 结果带引用来源（document § 文件名/段落 或 memory § layer）。
-文档导入/重建向量化为服务层能力（scripts 与测试使用；上传端点随 B8 前端）。
+文档上传使用原始请求体，引用可通过 chunkId 回查。
 """
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
+from app.core.exceptions import BizException
+from app.core.response import ErrorCode
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,6 +20,49 @@ from app.models.context import MemoryItem
 from app.rag.service import get_rag_service
 
 router = APIRouter(prefix="/memory", tags=["memory"])
+
+
+@router.get("/documents")
+async def documents():
+    rag = get_rag_service()
+    return {**rag.stats(), "items": rag.store.doc_ids()}
+
+
+@router.put("/documents")
+@router.post("/documents", status_code=201)
+async def upload_document(filename: str, request: Request):
+    if not filename.strip() or any(c in filename for c in "/\\:\0") or len(filename) > 180:
+        raise BizException(ErrorCode.VALIDATION_ERROR, "文件名无效", status_code=422)
+    data = bytearray()
+    async for block in request.stream():
+        if len(data) + len(block) > 10_000_000:
+            raise BizException(ErrorCode.INVALID_REQUEST, "文档超过 10 MB", status_code=413)
+        data.extend(block)
+    rag = get_rag_service()
+    exists = filename.rsplit(".", 1)[0] in rag.store.doc_ids()
+    if request.method == "PUT" and not exists:
+        raise BizException(ErrorCode.NOT_FOUND, "待替换文档不存在", status_code=404)
+    if request.method == "POST" and exists:
+        raise BizException(ErrorCode.CONFLICT, "已有同名文档，请更名", status_code=409)
+    try:
+        doc = await rag.import_document(filename, bytes(data))
+    except ValueError as exc:
+        raise BizException(ErrorCode.VALIDATION_ERROR, "无法解析或索引该文档", status_code=422) from exc
+    return {"docId": doc.doc_id, "chunks": doc.chunk_count, "warnings": doc.warnings}
+
+
+@router.delete("/documents/{doc_id}")
+async def delete_document(doc_id: str):
+    return {"removed": await get_rag_service().delete_document(doc_id)}
+
+
+@router.get("/chunks/{chunk_id}")
+async def chunk(chunk_id: str):
+    item = get_rag_service().store.get(chunk_id)
+    if not item:
+        raise BizException(ErrorCode.NOT_FOUND, "引用不存在", status_code=404)
+    return {"docId": item.doc_id, "chunkId": item.id, "source": item.source,
+            "text": item.text, "metadata": item.meta}
 
 
 class MemorySearchIn(BaseModel):
@@ -63,7 +108,7 @@ async def memory_search(
 ) -> dict:
     """混合检索：RAG 文档语料 + memory_items 关键词命中，RRF 排序、引用来源追踪。
 
-    - document 命中：RagService（向量+BM25→RRF；Reranker 预留接口）
+    - document 命中：RagService（向量+BM25→RRF；coverage-v2 规则重排）
     - memory 命中：memory_items 内容关键词匹配（语义向量检索待 Chroma/B6+ 深化）
     layers 过滤仅作用于 memory 命中（文档命中不受 layers 影响）。
     """
@@ -109,3 +154,40 @@ async def memory_search(
             "rank": len(doc_hits) + rank,
         })
     return {"query": body.query, "total": len(items), "items": items}
+
+
+@router.post("/reindex")
+async def rebuild_index():
+    rag = get_rag_service()
+    return {"reindexed": await rag.reindex(), **rag.stats()}
+
+
+class MemoryIn(BaseModel):
+    content: str = Field(min_length=1, max_length=1000)
+
+
+@router.post("/items", status_code=201)
+async def remember(body: MemoryIn, session: AsyncSession = Depends(get_db)):
+    from app.core.logging import redact
+    if not body.content.strip() or redact(body.content) != body.content:
+        raise BizException(ErrorCode.VALIDATION_ERROR, "记忆不能为空或包含凭据", status_code=422)
+    item = MemoryItem(layer="core", content=body.content.strip(), score=1)
+    session.add(item)
+    await session.flush()
+    return {"id": item.id, "content": item.content}
+
+
+@router.get("/items")
+async def memories(session: AsyncSession = Depends(get_db)):
+    items = await session.scalars(select(MemoryItem).where(
+        MemoryItem.layer == "core").order_by(MemoryItem.created_at.desc()).limit(100))
+    return {"items": [{"id": item.id, "content": item.content} for item in items]}
+
+
+@router.delete("/items/{item_id}")
+async def forget(item_id: str, session: AsyncSession = Depends(get_db)):
+    item = await session.get(MemoryItem, item_id)
+    if not item or item.layer != "core":
+        raise BizException(ErrorCode.NOT_FOUND, "记忆不存在", status_code=404)
+    await session.delete(item)
+    return {"removed": True}
