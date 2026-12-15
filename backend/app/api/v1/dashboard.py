@@ -25,12 +25,17 @@ async def dashboard_summary(session: AsyncSession = Depends(get_db)) -> Dashboar
     return await DashboardService(session).summary()
 
 
-@router.get("/dashboard/trends", response_model=DashboardTrendsOut)
+@router.get("/dashboard/trends", response_model=DashboardTrendsOut, response_model_exclude_none=True)
 async def dashboard_trends(
+    extended: bool = False,
     range: str = Query(default="7d", pattern="^(7d|14d|30d)$"),
     session: AsyncSession = Depends(get_db),
 ) -> DashboardTrendsOut:
-    return await DashboardService(session).trends(range)
+    result = await DashboardService(session).trends(range)
+    if not extended:
+        for point in result.token_trend:
+            point.by_model = None
+    return result
 
 
 @router.get("/agents/status", response_model=AgentStatusOut)

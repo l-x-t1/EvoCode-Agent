@@ -110,6 +110,8 @@ class ToolCallPage(Page[ToolCallOut]):
 
 
 class DiffFileOut(CamelModel):
+    change: str = "modified"
+    truncated: bool = False
     path: str
     additions: int
     deletions: int
@@ -140,6 +142,9 @@ class TestResultOut(CamelModel):
     failed: int
     skipped: int
     failures: list[TestFailureOut] = []
+    command: list[str] | None = None
+    exit_code: int | None = None
+    timed_out: bool = False
     log_tail: str | None = None
     created_at: datetime
 

@@ -8,7 +8,9 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from pydantic import field_validator
+from typing import Literal
+
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -49,15 +51,36 @@ class Settings(BaseSettings):
     TOOL_MAX_RETRIES: int = 2
     TOOL_MAX_STEPS: int = 20
     TOOL_OUTPUT_LIMIT_BYTES: int = 1_000_000
+    PYTEST_RUNNER: Literal["local", "docker"] = "local"
 
     # B3 LLM / Agent 编排（真实模型参与决策；GLM_API_KEY 走环境变量，绝不入代码/日志）
-    GLM_MODEL: str = "glm-5.3"
+    GLM_MODEL: str = Field(default="glm-5.3", min_length=1, max_length=40)
     GLM_FLASH_MODEL: str = "glm-5.3-flash"
-    LLM_TIMEOUT_SECONDS: int = 60
+    LLM_PROVIDER: Literal["glm", "local"] = "glm"
+    LOCAL_MODEL: str = Field(default="qwen2.5-coder-7b", min_length=1, max_length=40)
+    LOCAL_BASE_URL: str = "http://127.0.0.1:18088/v1"
+    GLM_FALLBACK_MODEL: str | None = Field(default=None, max_length=40)
+    MODEL_PRICES: dict[str, tuple[float, float]] = {}
+    OCR_PROVIDER: Literal["glm", "local", "local_vl"] = "glm"
+    EMBEDDING_PROVIDER: Literal["auto", "local", "hashing", "glm"] = "auto"
+    LOCAL_VISION_BASE_URL: str = "http://127.0.0.1:18089/v1"
+    LOCAL_VISION_MODEL: str = "qwen3-vl-2b"
+    LOCAL_EMBED_BASE_URL: str = "http://127.0.0.1:18090/v1"
+    LOCAL_EMBED_MODEL: str = "qwen3-embedding"
+    LOCAL_EMBED_DIM: int = Field(default=1024, gt=0, le=8192)
+
+    @property
+    def active_model(self) -> str:
+        return self.LOCAL_MODEL if self.LLM_PROVIDER == "local" else self.GLM_MODEL
+
+    LLM_TIMEOUT_SECONDS: int = Field(default=60, gt=0)
+    LLM_MAX_RETRIES: int = Field(default=2, ge=0, le=4)
+    AGENT_FULL_TESTS_ONLY: bool = False
+    AGENT_MAX_MODEL_CALLS: int = Field(default=40, ge=1, le=200)
     LLM_TEMPERATURE: float = 0.2
     LLM_MAX_TOKENS: int = 4096
-    AGENT_MAX_REPLANS: int = 2
-    AGENT_STEP_TURNS: int = 6          # 单个 step 内最多 LLM 决策轮数
+    AGENT_MAX_REPLANS: int = Field(default=2, ge=0, le=10)
+    AGENT_STEP_TURNS: int = Field(default=6, ge=1, le=50)          # 单个 step 内最多 LLM 决策轮数
     SSE_HEARTBEAT_SECONDS: int = 15
     SSE_POLL_SECONDS: float = 0.5
 

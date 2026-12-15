@@ -84,3 +84,46 @@ async def list_summaries(
             createdAt=s.compressed_at.isoformat() if s.compressed_at else None,
         ))
     return HistorySummaryListOut(items=items)
+
+
+@router.get("/sessions/{run_id}/snapshots")
+async def snapshots(run_id: str, session: AsyncSession = Depends(get_db)):
+    if not await session.get(AgentRun, run_id):
+        raise BizException(ErrorCode.NOT_FOUND, "运行不存在", status_code=404)
+    chain = await ContextManager(session).snapshot_chain(run_id)
+    return {"items": [{"id": s.id, "version": s.version, "current": s.is_current,
+                       "summary": s.summary, "usedTokens": s.used_tokens,
+                       "segments": s.segments, "createdAt": s.created_at} for s in chain]}
+
+
+@router.post("/sessions/{run_id}/snapshots/{snapshot_id}/restore")
+async def restore(run_id: str, snapshot_id: str, session: AsyncSession = Depends(get_db)):
+    from app.models.context import ContextSnapshot
+    from app.core.enums import TaskStatus, ContextTrigger
+    from app.agents.events import EventWriter
+
+    run = await session.get(AgentRun, run_id, with_for_update=True)
+    source = await session.get(ContextSnapshot, snapshot_id)
+    if not run or not source or source.run_id != run_id:
+        raise BizException(ErrorCode.NOT_FOUND, "未找到此运行的快照", status_code=404)
+    if run.status not in (*TaskStatus.terminal(), TaskStatus.WAITING_APPROVAL):
+        raise BizException(ErrorCode.CONFLICT, "运行中请等待审批或结束再恢复", status_code=409)
+    manager = ContextManager(session)
+    old = await manager.current_snapshot(run_id)
+    if old:
+        old.is_current = False
+        await session.flush()
+    # Restore the original history boundary. Do not hide messages created after it.
+    restored = ContextSnapshot(run_id=run_id, version=await manager._next_version(run_id),
+                               trigger=ContextTrigger.MANUAL, is_current=True,
+                               window_tokens=source.window_tokens, used_tokens=source.used_tokens,
+                               segments=source.segments, summary=source.summary,
+                               before_tokens=old.used_tokens if old else None,
+                               after_tokens=source.used_tokens, compressed_at=source.compressed_at)
+    session.add(restored)
+    await session.flush()
+    writer = EventWriter(session)
+    await writer.log(run_id, "context.restored", {"sourceId": source.id, "version": restored.version})
+    view = await manager.session_view(run, await session.get(AgentTask, run.task_id))
+    await writer.log(run_id, "context.updated", {"session": view})
+    return view
