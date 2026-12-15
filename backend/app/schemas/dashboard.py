@@ -29,6 +29,7 @@ class TokenTrendPoint(CamelModel):
     date: str
     glm53: int
     flash: int
+    by_model: dict[str, int] | None = None
 
 
 class DashboardTrendsOut(CamelModel):

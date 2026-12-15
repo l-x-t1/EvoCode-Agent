@@ -88,6 +88,9 @@ class GLMEmbeddingProvider(BaseEmbeddingProvider):
         self._ensure_configured()
         if not texts:
             return []
+        url = httpx.URL(self._base_url)
+        if url.scheme != "https" or not url.host or url.userinfo or url.query or url.fragment:
+            raise BizException(ErrorCode.MODEL_UNAVAILABLE, "嵌入服务地址无效", status_code=503)
         start = time.perf_counter()
         try:
             async with httpx.AsyncClient(base_url=self._base_url, timeout=30,
@@ -121,10 +124,42 @@ class GLMEmbeddingProvider(BaseEmbeddingProvider):
         return vectors
 
 
+class LocalEmbeddingProvider(BaseEmbeddingProvider):
+    def __init__(self):
+        cfg = get_settings()
+        self.name = cfg.LOCAL_EMBED_MODEL
+        self.dim = cfg.LOCAL_EMBED_DIM
+        self.url = httpx.URL(cfg.LOCAL_EMBED_BASE_URL)
+
+    async def embed_texts(self, texts):
+        if (self.url.scheme != "http" or self.url.host not in ("127.0.0.1", "::1")
+                or self.url.userinfo or self.url.query or self.url.fragment):
+            raise BizException(ErrorCode.MODEL_UNAVAILABLE, "本地嵌入只允许回环地址", status_code=503)
+        output = []
+        async with httpx.AsyncClient(base_url=self.url, trust_env=False, timeout=30) as client:
+            for text in texts:
+                try:
+                    result = await client.post("/embeddings", json={"model": self.name, "input": [text],
+                                               "encoding_format": "float"})
+                    result.raise_for_status()
+                    vector = result.json()["data"][0]["embedding"]
+                    if (not isinstance(vector, list) or len(vector) != self.dim
+                            or not all(type(n) in (int, float) and math.isfinite(n) for n in vector)):
+                        raise ValueError
+                    output.append(vector)
+                except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError):
+                    raise BizException(ErrorCode.MODEL_UNAVAILABLE, "本地嵌入服务异常或维度不匹配", status_code=502)
+        return output
+
+
 def get_embedding_provider() -> BaseEmbeddingProvider:
     """Provider 选择：GLM（key 已配置）优先，否则确定性哈希兜底（如实告警）。"""
     settings = get_settings()
-    if str(settings.GLM_API_KEY).strip():
+    if settings.EMBEDDING_PROVIDER == "local":
+        return LocalEmbeddingProvider()
+    if settings.EMBEDDING_PROVIDER == "hashing":
+        return HashingEmbeddingProvider()
+    if settings.EMBEDDING_PROVIDER == "glm" or (settings.LLM_PROVIDER == "glm" and str(settings.GLM_API_KEY).strip()):
         return GLMEmbeddingProvider()
     provider = HashingEmbeddingProvider()
     logger.warning("GLM_API_KEY 未配置，RAG 使用 Hashing 兜底嵌入（非语义质量，仅离线可用）")

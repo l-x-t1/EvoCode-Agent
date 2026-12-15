@@ -69,11 +69,11 @@ class RagEvalReport:
 
     @property
     def citation_validity(self) -> float:
-        return round(self.citation_valid / self.citation_total, 4) if self.citation_total else 1.0
+        return round(self.citation_valid / self.citation_total, 4) if self.citation_total else 0.0
 
     @property
     def refusal_rate(self) -> float:
-        return round(self.refusal_passed / self.refusal_total, 4) if self.refusal_total else 1.0
+        return round(self.refusal_passed / self.refusal_total, 4) if self.refusal_total else 0.0
 
     def to_markdown(self) -> str:
         lines = [
@@ -126,12 +126,10 @@ async def run_eval(golden_path: Path | None = None, *, top_k: int | None = None)
     k = top_k or settings.RAG_TOPK
 
     import tempfile
-    tmp = tempfile.mkdtemp(prefix="rag-eval-")
-    old_dir, old_backend = settings.RAG_DATA_DIR, settings.RAG_VECTOR_STORE
-    settings.RAG_DATA_DIR = tmp
-    settings.RAG_VECTOR_STORE = "file"       # 评测固定 file 库（确定性）
-    try:
-        svc = RagService()
+    from app.rag.store import FileVectorStore
+    from app.rag.embedding import HashingEmbeddingProvider
+    with tempfile.TemporaryDirectory(prefix="rag-eval-") as tmp:
+        svc = RagService(store=FileVectorStore(tmp), provider=HashingEmbeddingProvider(), offline=True)
         for d in golden["docs"]:
             await svc.import_document(d["filename"], d["content"].encode("utf-8"))
         report = RagEvalReport(backend=svc.store.backend, provider=svc.provider.name,
@@ -172,13 +170,13 @@ async def run_eval(golden_path: Path | None = None, *, top_k: int | None = None)
             ans = await svc.answer(q["query"], top_k=k)
             for c in ans.citations:
                 report.citation_total += 1
-                if c.chunk_id in {h.chunk_id for h in await svc.search(q["query"], top_k=k)}:
+                chunk = svc.store.get(c.chunk_id)
+                if (chunk and chunk.doc_id == c.doc_id and chunk.source == c.source
+                        and c.chunk_id in {h.chunk_id for h in await svc.search(q["query"], top_k=k)}):
                     report.citation_valid += 1
                 else:
                     report.invalid_citation_cases.append(f"{q['query']} → {c.chunk_id}")
         return report
-    finally:
-        settings.RAG_DATA_DIR, settings.RAG_VECTOR_STORE = old_dir, old_backend
 
 
 def _recall(retrieved: list[str], expected: list[str], k: int) -> float:
@@ -192,4 +190,4 @@ def _precision(retrieved: list[str], expected: list[str], k: int) -> float:
     if not retrieved[:k]:
         return 0.0
     got = set(retrieved[:k]) & set(expected)
-    return round(len(got) / len(retrieved[:k]), 4)
+    return round(len(got) / k, 4)

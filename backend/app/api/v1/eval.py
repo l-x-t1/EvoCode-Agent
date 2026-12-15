@@ -53,7 +53,7 @@ async def eval_overview(
     days = _range_or_422(range_)
     since = _since(days)
     counts = dict((await session.execute(
-        select(AgentTask.status, func.count()).group_by(AgentTask.status)
+        select(AgentTask.status, func.count()).where(AgentTask.created_at >= since).group_by(AgentTask.status)
     )).all())
     counts = {str(s): int(n) for s, n in counts.items()}
     completed = counts.get("completed", 0)
@@ -73,10 +73,10 @@ async def eval_overview(
     avg_cost = round(cost_total / tasks_total, 6) if tasks_total else 0.0
     compressions = int((await session.execute(
         select(func.count()).select_from(ContextSnapshot)
-        .where(ContextSnapshot.trigger != "initial", ContextSnapshot.created_at >= since)
+        .where(ContextSnapshot.trigger == "threshold", ContextSnapshot.created_at >= since)
     )).scalar_one())
     compression_rate = round(compressions / max(len((await session.execute(
-        select(AgentRun.id))).scalars().all()), 1), 4)
+        select(AgentRun.id).where(AgentRun.created_at >= since))).scalars().all()), 1), 4)
 
     # 按日趋势（created/succeeded/failed，零填充）
     day = func.date_trunc("day", AgentTask.created_at).label("day")
@@ -109,13 +109,13 @@ async def eval_models(
     rows = (await session.execute(
         select(AgentRun.model, func.count(), func.avg(AgentRun.duration_ms),
                func.sum(case((AgentRun.status == "completed", 1), else_=0)))
-        .group_by(AgentRun.model)
+        .where(AgentRun.created_at >= _since(days)).group_by(AgentRun.model)
     )).all()
     out: list[EvalModelCompareOut] = []
     for model, sample, avg_dur, succeeded in rows:
         cost = float((await session.execute(
             select(func.coalesce(func.sum(ModelUsage.cost), 0))
-            .where(ModelUsage.run_id.in_(select(AgentRun.id).where(AgentRun.model == model)))
+            .where(ModelUsage.run_id.in_(select(AgentRun.id).where(AgentRun.model == model, AgentRun.created_at >= _since(days))))
         )).scalar_one())
         out.append(EvalModelCompareOut(
             model=str(model), sampleSize=int(sample),
@@ -132,6 +132,7 @@ async def eval_skills(
     _range_or_422(range)
     rows = (await session.execute(
         select(SkillEvaluation, Skill.name).join(Skill, SkillEvaluation.skill_id == Skill.id)
+        .where(SkillEvaluation.created_at >= _since(_range_or_422(range)))
         .order_by(SkillEvaluation.created_at.desc())
     )).all()
     return [EvalSkillDeltaOut(
@@ -148,7 +149,7 @@ async def eval_compression(
     days = _range_or_422(range)
     rows = (await session.execute(
         select(ContextSnapshot)
-        .where(ContextSnapshot.trigger != "initial", ContextSnapshot.created_at >= _since(days))
+        .where(ContextSnapshot.trigger == "threshold", ContextSnapshot.created_at >= _since(days))
         .order_by(ContextSnapshot.compressed_at.desc())
         .limit(50)
     )).scalars().all()
@@ -181,3 +182,61 @@ async def eval_runs(
         id=r.id, suite=r.suite, taskCount=r.task_count, successRate=float(r.success_rate),
         avgTokens=r.avg_tokens, createdAt=r.created_at.isoformat() if r.created_at else None)
         for r in rows], total=int(total), page=page, size=size)
+
+
+@router.get("/metrics")
+async def metrics(range: str = Query("30d", pattern="^(7d|30d|90d)$"),
+                  session: AsyncSession = Depends(get_db)):
+    from app.models.execution import AgentExecutionLog, ToolCall
+    from app.core.metrics import snapshot
+    from app.services.health import get_readiness
+    from app.llm.client import get_llm_client
+
+    since = _since(_range_or_422(range))
+    usage = (await session.execute(select(func.count(ModelUsage.id),
+        func.sum(ModelUsage.prompt_tokens + ModelUsage.completion_tokens),
+        func.avg(ModelUsage.latency_ms), func.sum(ModelUsage.cost), func.count(ModelUsage.cost))
+        .where(ModelUsage.created_at >= since))).one()
+    tasks = (await session.execute(select(func.count(AgentTask.id),
+        func.count().filter(AgentTask.status == "completed"))
+        .where(AgentTask.created_at >= since))).one()
+    recovery = (await session.execute(select(func.count(AgentRun.id),
+        func.count().filter(AgentRun.status == "completed"))
+        .where(AgentRun.created_at >= since, AgentRun.replan_count > 0,
+               AgentRun.status.in_(["completed", "failed", "cancelled"])))).one()
+    tools = (await session.execute(select(func.count(ToolCall.id),
+        func.count().filter(ToolCall.status == "succeeded"))
+        .where(ToolCall.created_at >= since, ToolCall.status.in_(["succeeded", "failed"])))).one()
+    tests = (await session.execute(select(
+        func.sum(AgentExecutionLog.payload["result"]["passed"].as_integer()),
+        func.sum(AgentExecutionLog.payload["result"]["failed"].as_integer()))
+        .where(AgentExecutionLog.created_at >= since, AgentExecutionLog.event_type == "test.finished"))).one()
+    retries = await session.scalar(select(func.avg(func.greatest(
+        AgentExecutionLog.payload["attempts"].as_integer() - 1, 0)))
+        .where(AgentExecutionLog.created_at >= since,
+               AgentExecutionLog.event_type.in_(["tool.call.completed", "tool.call.failed"])))
+    failed = await session.scalar(select(func.count(AgentExecutionLog.id)).where(
+        AgentExecutionLog.created_at >= since, AgentExecutionLog.event_type == "model.failed"))
+    _, deps = await get_readiness()
+    total = sum(v or 0 for v in tests)
+    return {"modelCalls": usage[0] + failed, "modelErrors": failed, "tokens": usage[1] or 0,
+            "completionRate": tasks[1]/tasks[0] if tasks[0] else None,
+            "recoveryRate": recovery[1]/recovery[0] if recovery[0] else None,
+            "meanLatencyMs": float(usage[2]) if usage[2] is not None else None,
+            "cost": float(usage[3]) if usage[3] is not None and usage[0] == usage[4] else None,
+            "toolSuccessRate": tools[1]/tools[0] if tools[0] else None,
+            "testPassRate": tests[0]/total if total else None, "avgToolRetries": retries,
+            "system": {**snapshot(), **deps, "modelConfigured": get_llm_client().configured}}
+
+
+@router.get("/rag")
+async def rag_metrics():
+    import json
+    from pathlib import Path
+    from app.core.exceptions import BizException
+    from app.core.response import ErrorCode
+
+    report = Path(__file__).resolve().parents[3] / "eval" / "metrics.json"
+    if not report.is_file():
+        raise BizException(ErrorCode.NOT_FOUND, "请先运行 python -m eval.run_rag_eval", status_code=404)
+    return json.loads(report.read_text("utf-8"))

@@ -96,16 +96,13 @@ class DashboardRepository(BaseRepository):
         acc: dict[str, dict[str, int]] = {}
         for r in rows:
             d = r.day.date().isoformat()
-            acc.setdefault(d, {"glm53": 0, "flash": 0})
-            if r.model == "glm-5.3":
-                acc[d]["glm53"] += int(r[2])
-            elif r.model == "glm-5.3-flash":
-                acc[d]["flash"] += int(r[2])
+            acc.setdefault(d, {})[r.model] = int(r[2])
         out: list[dict[str, Any]] = []
         for i in range(days):
             d = (start + timedelta(days=i)).date().isoformat()
-            v = acc.get(d, {"glm53": 0, "flash": 0})
-            out.append({"date": d, **v})
+            v = acc.get(d, {})
+            out.append({"date": d, "glm53": v.get("glm-5.3", 0), "flash": v.get("glm-5.3-flash", 0),
+                        "by_model": v})
         return out
 
     async def agent_step_counts(self) -> dict[str, int]:
