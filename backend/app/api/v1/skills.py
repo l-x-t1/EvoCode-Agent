@@ -8,12 +8,15 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
+from pydantic import BaseModel, Field
+from app.core.enums import SkillCategory
 
 from app.api.deps import get_current_user, get_db
 from app.models.user import User
 from app.schemas.skills import (
     RollbackIn,
     SkillCandidateOut,
+    SkillChecksOut,
     SkillCandidatePage,
     SkillEventListOut,
     SkillEvaluationListOut,
@@ -29,6 +32,20 @@ from app.skills.service import SkillService
 router = APIRouter(prefix="/skills", tags=["skills"])
 
 
+class RegisterSkill(BaseModel):
+    name: str = Field(min_length=1, max_length=100, pattern=r"^[^\r\n#]+$")
+    category: SkillCategory
+    scenario: str = Field(min_length=1, max_length=300)
+    instructions: str = Field(min_length=10, max_length=5000)
+    caution: str = Field(min_length=1, max_length=500)
+
+
+@router.post("/candidates", response_model=SkillCandidateOut, status_code=201)
+async def propose_skill(body: RegisterSkill, session: AsyncSession = Depends(get_db),
+                        _: User = Depends(get_current_user)):
+    return await SkillService(session).register(**body.model_dump())
+
+
 @router.get("/candidates", response_model=SkillCandidatePage)
 async def list_candidates(
     status: str = Query(default="pending", pattern="^(pending|approved|rejected)$"),
@@ -38,6 +55,13 @@ async def list_candidates(
     _: User = Depends(get_current_user),
 ) -> SkillCandidatePage:
     return await SkillService(session).list_candidates(status=status, page=page, size=size)
+
+
+@router.get("/candidates/{candidate_id}/checks", response_model=SkillChecksOut)
+async def candidate_checks(candidate_id: str, session: AsyncSession = Depends(get_db),
+                           _: User = Depends(get_current_user)):
+    """核对历史执行证据、文本与版本。此接口仅回看已记录的测试，不运行代码。"""
+    return await SkillService(session).candidate_checks(candidate_id)
 
 
 @router.post("/candidates/{candidate_id}/review", response_model=SkillCandidateOut)
@@ -136,3 +160,8 @@ async def list_usages(
     _: User = Depends(get_current_user),
 ) -> SkillUsageListOut:
     return await SkillService(session).list_usages(skill_id, cursor)
+
+
+@router.post("/from-run/{run_id}", response_model=SkillCandidateOut, status_code=201)
+async def propose_from_run(run_id: str, session: AsyncSession = Depends(get_db)):
+    return await SkillService(session).propose_candidate_from_run(run_id)

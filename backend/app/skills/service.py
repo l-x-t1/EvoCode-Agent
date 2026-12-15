@@ -15,7 +15,7 @@ import difflib
 import json
 from datetime import datetime, timezone
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums import (
@@ -23,12 +23,13 @@ from app.core.enums import (
     CandidateStatus,
     SkillSource,
     SkillStatus,
+    TaskStatus,
 )
 from app.core.exceptions import BizException
 from app.core.response import ErrorCode
-from app.models.execution import ToolCall
+from app.models.execution import AgentExecutionLog
 from app.models.skill import Skill, SkillCandidate, SkillEvaluation, SkillVersion
-from app.models.task import AgentRun, AgentTask, Plan, PlanStep
+from app.models.task import AgentRun, AgentTask
 from app.repositories.base import BaseRepository
 from app.schemas.skills import (
     DiffFileOut,
@@ -44,13 +45,14 @@ from app.schemas.skills import (
     SkillVersionOut,
     SkillVersionSourceOut,
 )
+from app.skills.checks import Trace, checks, digest, one_line
 
 
 def _v(value) -> str:
     return str(value.value) if hasattr(value, "value") else str(value)
 
 
-def _to_skill_out(skill: Skill) -> SkillOut:
+def _to_skill_out(skill: Skill, assigned: int, rate: float) -> SkillOut:
     return SkillOut(
         id=skill.id,
         name=skill.name,
@@ -60,8 +62,8 @@ def _to_skill_out(skill: Skill) -> SkillOut:
         status=_v(skill.status),
         currentVersion=skill.current_version,
         metrics=SkillMetricsOut(
-            usage_count=skill.usage_count,
-            success_rate=float(skill.success_rate),
+            usage_count=assigned,
+            success_rate=rate,
             evolutions=skill.evolutions,
             avg_token_delta=skill.avg_token_delta,
         ),
@@ -155,6 +157,21 @@ class SkillService(BaseRepository):
         super().__init__(session)
 
     # ------------------------------------------------------------------ 查询
+    async def _with_metrics(self, skills: list[Skill]) -> list[SkillOut]:
+        """One aggregate for a page. Association is not evidence of causal improvement."""
+        if not skills:
+            return []
+        counts = await self.session.execute(
+            select(Skill.id, func.count(AgentTask.id),
+                   func.count().filter(AgentTask.status == TaskStatus.COMPLETED),
+                   func.count().filter(AgentTask.status.in_((TaskStatus.COMPLETED, TaskStatus.FAILED))))
+            .join(AgentTask, AgentTask.skill_ids.contains(func.jsonb_build_array(Skill.id)))
+            .where(Skill.id.in_([s.id for s in skills])).group_by(Skill.id)
+        )
+        by_id = {sid: (total, round(done/finished, 4) if finished else 0.)
+                 for sid, total, done, finished in counts}
+        return [_to_skill_out(skill, *by_id.get(skill.id, (0, 0.))) for skill in skills]
+
     async def list_skills(
         self, *, q: str | None, category: str | None, status: str | None,
         page: int, size: int,
@@ -168,14 +185,14 @@ class SkillService(BaseRepository):
         if status:
             stmt = stmt.where(Skill.status == status)
         items, total = await self._paged(stmt, page, size)
-        return SkillPage(items=[_to_skill_out(s) for s in items],
+        return SkillPage(items=await self._with_metrics(items),
                          total=total, page=page, size=size)
 
     async def get_skill(self, skill_id: str) -> SkillOut:
         skill = await self.session.get(Skill, skill_id)
         if skill is None:
             raise BizException(ErrorCode.NOT_FOUND, f"Skill 不存在: {skill_id}", status_code=404)
-        return _to_skill_out(skill)
+        return (await self._with_metrics([skill]))[0]
 
     async def list_versions(self, skill_id: str) -> SkillVersionListOut:
         await self._require_skill(skill_id)
@@ -225,7 +242,7 @@ class SkillService(BaseRepository):
             overlap = len(query & bag)
             if overlap > 0:
                 scored.append((overlap, s))
-        scored.sort(key=lambda pair: -pair[0])
+        scored.sort(key=lambda pair: (-pair[0], pair[1].id))
         return [s for _, s in scored[:limit]]
 
     async def discover_skill_ids(self, title: str, description: str, limit: int = 3) -> list[str]:
@@ -234,7 +251,7 @@ class SkillService(BaseRepository):
     # ------------------------------------------------------------------ 回滚
     async def rollback(self, skill_id: str, target_version: str, reason: str | None) -> SkillOut:
         """回滚 = 以新版本号发布目标版本的内容（版本历史完整、可审计）。"""
-        skill = await self._require_skill(skill_id)
+        skill = await self._require_skill(skill_id, lock=True)
         rows = list((await self.session.execute(
             select(SkillVersion).where(SkillVersion.skill_id == skill_id)
         )).scalars().all())
@@ -244,6 +261,8 @@ class SkillService(BaseRepository):
             raise BizException(ErrorCode.NOT_FOUND, f"目标版本不存在: {target_version}",
                                status_code=404)
         new_version = _next_patch(skill.current_version)
+        if new_version in by_ver or len(new_version) > 20:
+            raise BizException(ErrorCode.CONFLICT, "回滚版本号不可用", status_code=409)
         v = SkillVersion(
             skill_id=skill_id, version=new_version,
             # changelog 确定性以「回滚」开头：skill_events 以此派生 rolled_back 事件
@@ -255,7 +274,7 @@ class SkillService(BaseRepository):
         skill.updated_at = datetime.now(timezone.utc)
         self.session.add(v)
         await self.session.flush()
-        return _to_skill_out(skill)
+        return (await self._with_metrics([skill]))[0]
 
     # ------------------------------------------------------------------ 候选与审核
     async def list_candidates(
@@ -267,6 +286,47 @@ class SkillService(BaseRepository):
         items, total = await self._paged(stmt, page, size)
         return SkillCandidatePage(items=[_to_candidate_out(c) for c in items],
                                   total=total, page=page, size=size)
+
+    async def register(self, *, name, category, scenario, instructions, caution):
+        from app.core.logging import redact
+        content = (f"# {name}\n\n## 适用场景\n{scenario}\n\n## 执行要点\n{instructions}"
+                   f"\n\n## 注意事项\n{caution}")
+        if (not all(s.strip() for s in [name, scenario, instructions, caution])
+                or len(instructions.strip()) < 10 or redact(content) != content):
+            raise BizException(ErrorCode.VALIDATION_ERROR, "候选内容为空、过短或含凭据", status_code=422)
+        candidate = SkillCandidate(kind=CandidateKind.CREATE, proposed_version="0.1.0",
+            proposed_content=content, summary=scenario, evidence_task_ids=[],
+            evaluation={"category": category.value, "suite": "structure-v1", "before": 0,
+                        "checks": "registration-v1", "contentHash": digest(content),
+                        "after": _evaluate_content(content), "sampleSize": 1},
+            status=CandidateStatus.PENDING)
+        self.session.add(candidate)
+        await self.session.flush()
+        return _to_candidate_out(candidate)
+
+    async def _verify(self, candidate, *, lock=False):
+        info = candidate.evaluation or {}
+        trace = None
+        if info.get("runId"):
+            run = await self.session.get(AgentRun, info["runId"])
+            if run is not None:
+                trace = await Trace.load(self.session, run)
+        skill = None
+        version_ok = True
+        if candidate.skill_id and candidate.status == CandidateStatus.PENDING:
+            skill = await self._require_skill(candidate.skill_id, lock=lock)
+            collision = await self.session.scalar(select(SkillVersion.id).where(
+                SkillVersion.skill_id == skill.id, SkillVersion.version == candidate.proposed_version))
+            version_ok = (not collision and skill.status == SkillStatus.ACTIVE
+                          and info.get("baseVersion", skill.current_version) == skill.current_version)
+        return checks(candidate, trace=trace, version_ok=version_ok), skill, trace
+
+    async def candidate_checks(self, candidate_id: str) -> dict:
+        candidate = await self.session.get(SkillCandidate, candidate_id)
+        if not candidate:
+            raise BizException(ErrorCode.NOT_FOUND, "候选不存在", status_code=404)
+        result, _, _ = await self._verify(candidate)
+        return result
 
     async def review_candidate(
         self, candidate_id: str, *, decision: str, comment: str | None, reviewer: str,
@@ -282,17 +342,18 @@ class SkillService(BaseRepository):
         if decision not in ("approved", "rejected"):
             raise BizException(ErrorCode.VALIDATION_ERROR,
                                "decision 仅支持 approved / rejected", status_code=422)
-        c = await self.session.get(SkillCandidate, candidate_id)
+        c = await self.session.get(SkillCandidate, candidate_id, with_for_update=True, populate_existing=True)
         if c is None:
             raise BizException(ErrorCode.NOT_FOUND, f"候选不存在: {candidate_id}", status_code=404)
         if c.status != CandidateStatus.PENDING:
             raise BizException(ErrorCode.CONFLICT,
                                f"候选已处于终态（{_v(c.status)}），不可重复审核",
                                status_code=409, details={"currentStatus": _v(c.status)})
-        c.status = CandidateStatus.APPROVED if decision == "approved" else CandidateStatus.REJECTED
-        c.reviewed_by = reviewer
-        c.reviewed_at = datetime.now(timezone.utc)
         if decision == "approved":
+            result, skill, trace = await self._verify(c, lock=True)
+            if not result["passed"]:
+                raise BizException(ErrorCode.CONFLICT, "候选检查未通过，请复核历史证据与基线版本",
+                                   details=result, status_code=409)
             if c.skill_id is None:
                 # CREATE 候选：批准即创建新技能（审核闸门不变：批准仍是唯一发布路径）。
                 # 名称取候选内容首行标题；slug 确定性派生 + 唯一后缀。
@@ -312,14 +373,12 @@ class SkillService(BaseRepository):
                 slug = f"{base}-{_uuid.uuid4().hex[:8]}"
                 skill = Skill(
                     name=name, slug=slug, description=c.summary[:300],
-                    category=SkillCategory.OTHER, status=SkillStatus.ACTIVE,
+                    category=SkillCategory((c.evaluation or {}).get("category", "other")), status=SkillStatus.ACTIVE,
                     current_version=c.proposed_version, evolutions=0,
                 )
                 self.session.add(skill)
                 await self.session.flush()
                 c.skill_id = skill.id
-            else:
-                skill = await self._require_skill(c.skill_id)
             v = SkillVersion(
                 skill_id=c.skill_id, version=c.proposed_version,
                 changelog=f"候选发布：{c.summary[:160]}" + (f"（{comment}）" if comment else ""),
@@ -331,66 +390,63 @@ class SkillService(BaseRepository):
             skill.current_version = c.proposed_version
             skill.evolutions += 1
             skill.updated_at = datetime.now(timezone.utc)
+            await self.session.flush()
+            info = c.evaluation or {}
+            if info.get("suite"):
+                self.session.add(SkillEvaluation(
+                    skill_id=c.skill_id, version_id=v.id, suite=info["suite"],
+                    before_score=info.get("before", 0), after_score=info.get("after", 0),
+                    sample_size=info.get("sampleSize", 0)))
+            if trace is not None:
+                base = await self.session.scalar(select(SkillVersion.content).where(
+                    SkillVersion.skill_id == skill.id, SkillVersion.version == info.get("baseVersion")))
+                before = trace.coverage(base or "")
+                after = trace.coverage(c.proposed_content)
+                self.session.add(SkillEvaluation(
+                    skill_id=c.skill_id, version_id=v.id, suite="trace-replay-v1",
+                    before_score=sum(before.values()) / len(before),
+                    after_score=sum(after.values()) / len(after), sample_size=len(after)))
+        c.status = CandidateStatus.APPROVED if decision == "approved" else CandidateStatus.REJECTED
+        c.reviewed_by = reviewer
+        c.reviewed_at = datetime.now(timezone.utc)
         await self.session.flush()
         return _to_candidate_out(c)
 
     async def propose_candidate_from_run(self, run_id: str) -> SkillCandidateOut:
-        """从任务执行反馈生成候选（MVP：确定性抽取式；LLM 增强待 GLM key）。
-
-        证据：任务标题/失败步骤/最近工具结果。生成的候选固定 pending，
-        不触发发布（审核闸门红线）。
-        """
+        """从终态记录抽取经验。只允许修订该任务选用的技能，不重新猜测关联。"""
         run = await self.session.get(AgentRun, run_id)
         if run is None:
             raise BizException(ErrorCode.NOT_FOUND, f"Run 不存在: {run_id}", status_code=404)
+        if run.status not in (TaskStatus.COMPLETED, TaskStatus.FAILED):
+            raise BizException(ErrorCode.CONFLICT, "仅支持已完成或失败的运行", status_code=409)
         task = await self.session.get(AgentTask, run.task_id)
         if task is None:
             raise BizException(ErrorCode.NOT_FOUND, "任务不存在", status_code=404)
-        steps = list((await self.session.execute(
-            select(PlanStep).where(PlanStep.plan_id.in_(
-                select(Plan.id).where(Plan.run_id == run.id)))
-            .order_by(PlanStep.idx.asc())
-        )).scalars().all())
-        failed = [s.title for s in steps if _v(s.status) == "failed"]
-        tools = list((await self.session.execute(
-            select(ToolCall).where(ToolCall.run_id == run.id)
-            .order_by(ToolCall.created_at.desc()).limit(5)
-        )).scalars().all())
-        summary = (f"任务「{task.title}」执行反馈："
-                   + (f"失败步骤：{'、'.join(failed)}；" if failed else "无失败步骤；")
-                   + f"涉及工具：{'、'.join(f'{t.server}.{t.tool}' for t in tools) or '无'}")
-        proposed_content = (f"# {task.title}\n\n## 适用场景\n{task.description[:300]}\n\n"
-                            f"## 执行要点\n" + "\n".join(f"- {s.title}" for s in steps) +
-                            ("\n\n## 注意事项\n- " + "；".join(failed) if failed else ""))
-        # 自进化闭环（P2）：已有匹配技能 → REVISE 候选（挂到现有技能，评估含 before 基线）；
-        # 否则 CREATE 候选（审核批准时创建新技能）。评估均为确定性 structure-v1。
-        matches = await self.discover_skills(task.title, task.description, limit=1)
-        if matches:
-            skill = matches[0]
-            current = await self.session.execute(
-                select(SkillVersion).where(
-                    SkillVersion.skill_id == skill.id,
-                    SkillVersion.version == skill.current_version)
-            )
-            current_v = current.scalar_one_or_none()
-            kind = CandidateKind.REVISE
-            proposed_version = _next_patch(skill.current_version)
-            evaluation = {
-                "suite": "structure-v1",
-                "before": _evaluate_content(current_v.content) if current_v else 0.0,
-                "after": _evaluate_content(proposed_content),
-                "sampleSize": 1,
-            }
-        else:
-            skill = None
-            kind = CandidateKind.CREATE
-            proposed_version = "0.1.0"
-            evaluation = {
-                "suite": "structure-v1",
-                "before": 0.0,
-                "after": _evaluate_content(proposed_content),
-                "sampleSize": 1,
-            }
+        trace = await Trace.load(self.session, run)
+        summary = (f"任务「{one_line(task.title)}」执行反馈："
+                   + (f"失败步骤：{'、'.join(trace.failed)}；" if trace.failed else "无失败步骤；")
+                   + f"涉及工具：{'、'.join(trace.tools) or '无'}")
+        proposed_content = trace.guidance(task)
+        pinned = await self.session.scalar(select(AgentExecutionLog.payload).where(
+            AgentExecutionLog.run_id == run.id, AgentExecutionLog.event_type == "skill.context")
+            .order_by(AgentExecutionLog.seq).limit(1))
+        versions = {s["id"]: s["version"] for s in (pinned or {}).get("skills", [])}
+        skill = None
+        for sid in (list(versions) if pinned is not None else task.skill_ids or []):
+            active = await self.session.get(Skill, sid)
+            if active and active.status == SkillStatus.ACTIVE:
+                skill = active
+                break
+        evaluation = {"suite": "structure-v1", "before": 0., "after": _evaluate_content(proposed_content),
+                      "sampleSize": 1, "checks": "trace-replay-v1", "runId": run.id,
+                      "traceHash": trace.fingerprint, "contentHash": digest(proposed_content)}
+        kind, proposed_version = CandidateKind.CREATE, "0.1.0"
+        if skill:
+            base = versions.get(skill.id, skill.current_version)
+            content = await self.session.scalar(select(SkillVersion.content).where(
+                SkillVersion.skill_id == skill.id, SkillVersion.version == base))
+            evaluation.update(baseVersion=base, before=_evaluate_content(content or ""))
+            kind, proposed_version = CandidateKind.REVISE, _next_patch(base)
         c = SkillCandidate(
             skill_id=skill.id if skill is not None else None,
             kind=kind,
@@ -424,11 +480,14 @@ class SkillService(BaseRepository):
                 message=v.changelog[:200] or f"{v.version} 发布",
                 createdAt=v.created_at)))
         for c in candidates:
-            ctype = {"pending": "proposed", "approved": "approved", "rejected": "rejected"}[_v(c.status)]
             items.append((c.created_at, SkillEventOut(
-                id=c.id, skillId=c.skill_id, type=ctype,
+                id=c.id, skillId=c.skill_id, type="proposed",
                 message=f"候选（{_v(c.kind)}）：{c.summary[:160]}",
                 createdAt=c.created_at)))
+            if c.reviewed_at and c.status != CandidateStatus.PENDING:
+                items.append((c.reviewed_at, SkillEventOut(
+                    id=c.id + "-review", skillId=c.skill_id, type=_v(c.status),
+                    message=f"{c.reviewed_by or '审核人'} · {c.summary[:160]}", createdAt=c.reviewed_at)))
         items.sort(key=lambda x: x[0], reverse=True)
         return SkillEventListOut(items=[e for _, e in items[:limit]])
 
@@ -465,8 +524,8 @@ class SkillService(BaseRepository):
         ) for t in rows])
 
     # ------------------------------------------------------------------ 内部
-    async def _require_skill(self, skill_id: str) -> Skill:
-        skill = await self.session.get(Skill, skill_id)
+    async def _require_skill(self, skill_id: str, *, lock: bool = False) -> Skill:
+        skill = await self.session.get(Skill, skill_id, with_for_update=lock, populate_existing=lock)
         if skill is None:
             raise BizException(ErrorCode.NOT_FOUND, f"Skill 不存在: {skill_id}", status_code=404)
         return skill

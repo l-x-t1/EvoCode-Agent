@@ -92,6 +92,28 @@ class SkillCandidatePage(Page[SkillCandidateOut]):
     pass
 
 
+class SkillCheckOut(CamelModel):
+    name: str
+    passed: bool
+
+
+class HistoricalTestOut(CamelModel):
+    exitCode: int | None
+    passed: int | None
+    failed: int | None
+    skipped: int | None
+    timedOut: bool | None
+
+
+class SkillChecksOut(CamelModel):
+    suite: str
+    passed: bool
+    runId: str | None
+    baseVersion: str | None
+    checks: list[SkillCheckOut]
+    tests: list[HistoricalTestOut]
+
+
 class SkillReviewIn(CamelModel):
     decision: str  # approved | rejected
     comment: str | None = None

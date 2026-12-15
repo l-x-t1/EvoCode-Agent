@@ -3,12 +3,13 @@
 - GET：settings 表无行 → 代码内置默认值（models 域 keyMasked 掩码，绝不回显完整 key）
 - PUT：任意 JSON 对象 upsert（服务端只存不解释）
 - POST /settings/models/test：真实连通测试（key 缺失/网络错误 → ok:false，不抛 500）
-- POST /settings/mcp/{id}/discover：MCP 引擎未实现 → 501 mcp_unavailable（诚实）
+- POST /settings/mcp/{id}/discover：内置只读 MCP Server
 """
 
 from __future__ import annotations
 
 import time
+import re
 
 from fastapi import APIRouter, Body, Depends
 from pydantic import BaseModel, Field
@@ -54,15 +55,18 @@ def _mask_key(key: str) -> str:
     if not key.strip():
         return "未配置"
     tail = key[-4:] if len(key) >= 4 else key
-    return f"已配置（****{tail}）"
+    return "***" + tail if len(key) > 4 else "***"
 
 
 def _masked_models_value(base: dict) -> dict:
     """models 域响应注入 keyMasked（覆盖已存值，保证不泄露真实 key）。"""
     settings = get_settings()
     value = dict(base) if isinstance(base, dict) else dict(_DEFAULTS["models"])
+    if settings.LLM_PROVIDER == "local":
+        value.update(keyMasked="本地推理", baseUrl=settings.LOCAL_BASE_URL)
+        return value
     value["keyMasked"] = _mask_key(str(settings.GLM_API_KEY))
-    value.setdefault("baseUrl", settings.GLM_BASE_URL)
+    value["baseUrl"] = settings.GLM_BASE_URL
     return value
 
 
@@ -83,7 +87,7 @@ def _domain_or_422(domain: str) -> str:
 
 
 @router.get("/{domain}")
-async def get_settings_domain(domain: str, session: AsyncSession = Depends(get_db)) -> object:
+async def get_settings_domain(domain: str, session: AsyncSession = Depends(get_db), extended: bool = False) -> object:
     domain = _domain_or_422(domain)
     row = await _read_row(session, domain)
     if row is not None:
@@ -93,6 +97,13 @@ async def get_settings_domain(domain: str, session: AsyncSession = Depends(get_d
     if domain == "models":
         stored = value if isinstance(value, dict) else {}
         value = _masked_models_value(stored)
+        if extended:
+            cfg = get_settings()
+            value.update(provider=cfg.LLM_PROVIDER, activeModel=cfg.active_model, ocrProvider=cfg.OCR_PROVIDER)
+            if cfg.LLM_PROVIDER == "local" and not any(
+                    m.get("id") == cfg.LOCAL_MODEL for m in value.get("models", []) if isinstance(m, dict)):
+                value["models"] = [*value.get("models", []), {"id": cfg.LOCAL_MODEL, "enabled": True,
+                                   "temperature": 0, "maxTokens": cfg.LLM_MAX_TOKENS}]
     return value
 
 
@@ -101,7 +112,29 @@ async def put_settings_domain(
     domain: str, body: dict = Body(...), session: AsyncSession = Depends(get_db)
 ) -> object:
     domain = _domain_or_422(domain)
+    if domain == "system" and body.get("sandboxEnabled"):
+        raise BizException(ErrorCode.VALIDATION_ERROR, "未安装系统隔离执行器", status_code=422)
+    if domain == "mcp":
+        servers = body.get("servers")
+        if not isinstance(servers, list) or len(servers) > 8:
+            raise BizException(ErrorCode.VALIDATION_ERROR, "Server 列表无效", status_code=422)
+        ids = set()
+        for server in servers:
+            sid = server.get("id") if isinstance(server, dict) else None
+            if (not isinstance(sid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,48}", sid)
+                    or sid in {"workspace", "git"} or sid in ids):
+                raise BizException(ErrorCode.VALIDATION_ERROR, "Server 标识无效", status_code=422)
+            ids.add(sid)
+            server.pop("env", None)
+            if server.get("commandOrUrl") == "builtin:filesystem":
+                server.pop("args", None)
+            server.update(status="disabled", tools=[])
+    from app.core.logging import redact
+    if redact(body) != body:
+        raise BizException(ErrorCode.VALIDATION_ERROR, "禁止在设置中提交敏感字段", status_code=422)
     if domain == "models" and isinstance(body, dict):
+        for field in ("provider", "activeModel", "ocrProvider"):
+            body.pop(field, None)
         body = _masked_models_value(body)   # keyMasked 以服务端为准（不泄露/不接受真实 key）
     row = await _read_row(session, domain)
     if row is None:
@@ -120,20 +153,21 @@ async def test_models() -> ModelsTestOut:
     settings = get_settings()
     client = get_llm_client()
     if not client.configured:
-        return ModelsTestOut(ok=False, model=settings.GLM_MODEL,
+        return ModelsTestOut(ok=False, model=settings.active_model,
                              error="GLM_API_KEY 未配置")
     start = time.perf_counter()
     try:
-        resp = await client.chat([LLMMessage(role="user", content="ping")], max_tokens=1)
+        resp = await client.chat([LLMMessage(role="user", content="Reply with OK.")], max_tokens=128)
         return ModelsTestOut(ok=True, model=resp.model,
                              latencyMs=int((time.perf_counter() - start) * 1000))
     except BizException as exc:
-        return ModelsTestOut(ok=False, model=settings.GLM_MODEL, error=exc.message)
+        return ModelsTestOut(ok=False, model=settings.active_model, error=exc.message)
 
 
 # ── MCP（P4）：stdio JSON-RPC 客户端 + 真实 discover/call ──────────────
 
-from app.mcp.client import McpConnectionError, McpStdioClient
+from app.mcp.client import McpConnectionError
+from app.mcp.bridge import discover, register
 
 
 async def _load_servers(session: AsyncSession) -> list[dict]:
@@ -154,40 +188,16 @@ async def _find_server(session: AsyncSession, server_id: str) -> dict:
     raise BizException(ErrorCode.NOT_FOUND, f"MCP Server 不存在: {server_id}", status_code=404)
 
 
-def _make_client(server: dict) -> McpStdioClient:
-    if str(server.get("transport", "stdio")) != "stdio":
-        raise BizException(ErrorCode.MCP_UNAVAILABLE,
-                           "仅实现 stdio 传输；SSE 传输暂未实现（如实拒绝）", status_code=501)
-    if not server.get("enabled", True):
-        raise BizException(ErrorCode.INVALID_REQUEST,
-                           f"MCP Server 已禁用: {server.get('id')}", status_code=422)
-    command = str(server.get("commandOrUrl", "")).strip()
-    if not command:
-        raise BizException(ErrorCode.VALIDATION_ERROR,
-                           "MCP Server 缺 commandOrUrl", status_code=422)
-    args = server.get("args") if isinstance(server.get("args"), list) else []
-    env = server.get("env") if isinstance(server.get("env"), dict) else None
-    return McpStdioClient(command=command, args=[str(a) for a in args],
-                          env={str(k): str(v) for k, v in (env or {}).items()},
-                          timeout=15.0)
-
-
 @router.post("/mcp/{server_id}/discover")
 async def mcp_discover(server_id: str, session: AsyncSession = Depends(get_db)) -> dict:
     """真实工具发现：启动 Server → initialize → tools/list → 持久化状态与工具清单。"""
     server = await _find_server(session, server_id)
-    client = _make_client(server)
     try:
-        await client.initialize()
-        tools = await client.list_tools()
-    except McpConnectionError as exc:
-        await _persist_mcp_status(session, server, status="error", error=str(exc))
-        raise BizException(ErrorCode.MCP_UNAVAILABLE,
-                           f"MCP Server 连接失败: {exc}", status_code=502) from exc
-    finally:
-        await client.close()
-    tool_items = [{"name": t.name, "description": t.description, "risk": "gated"}
-                  for t in tools]
+        tool_items = await discover(server)
+    except (McpConnectionError, TimeoutError) as exc:
+        await _persist_mcp_status(session, server, status="error", error="连接失败", tools=[])
+        await session.commit()
+        raise BizException(ErrorCode.MCP_UNAVAILABLE, "MCP 连接失败", status_code=502) from exc
     await _persist_mcp_status(session, server, status="connected", tools=tool_items)
     return {"ok": True, "error": None, "serverId": server_id,
             "tools": tool_items}
@@ -235,16 +245,37 @@ async def mcp_call(server_id: str, body: McpCallIn,
                    session: AsyncSession = Depends(get_db)) -> dict:
     """真实工具调用：initialize → tools/call → content 提取。调用失败如实报错。"""
     server = await _find_server(session, server_id)
-    client = _make_client(server)
+    from app.tools.base import ToolArgError, validate_args
+    from app.tools.registry import build_default_registry
+    from app.services.harness import permission_map
+
+    registry = build_default_registry()
     try:
-        result = await client.call_tool(body.name, body.args)
-    except McpConnectionError as exc:
-        raise BizException(ErrorCode.MCP_UNAVAILABLE,
-                           f"MCP 工具调用失败: {exc}", status_code=502) from exc
-    finally:
-        await client.close()
-    content = "\n".join(
-        str(part.get("text", "")) for part in result.get("content", [])
-        if isinstance(part, dict) and part.get("type") == "text")
-    return {"ok": not result.get("isError", False), "tool": body.name,
-            "content": content, "isError": bool(result.get("isError", False))}
+        register(registry, server, await discover(server))
+        spec = registry.get(server_id, body.name)
+        validate_args(spec, body.args)
+        row = await _read_row(session, "permissions")
+        policies = permission_map(row.value) if row and isinstance(row.value, dict) else {}
+        if policies.get(spec.full_name, "auto") != "auto":
+            raise BizException(ErrorCode.APPROVAL_REQUIRED, "禁止直接调用此工具", status_code=403)
+        result = await spec.handler(None, body.args)
+    except (KeyError, ToolArgError) as exc:
+        raise BizException(ErrorCode.VALIDATION_ERROR, "工具或参数错误", status_code=422) from exc
+    except (McpConnectionError, TimeoutError) as exc:
+        raise BizException(ErrorCode.MCP_UNAVAILABLE, "MCP 调用失败", status_code=502) from exc
+    return {"ok": result.ok, "tool": body.name, "content": result.output["content"],
+            "isError": not result.ok}
+
+
+@router.get("/permissions/effective")
+async def effective_permissions(session: AsyncSession = Depends(get_db)):
+    from app.tools.registry import build_default_registry
+    from app.mcp.bridge import refresh_registry
+    from app.services.harness import HarnessService
+
+    registry = build_default_registry()
+    await refresh_registry(session, registry)
+    harness = HarnessService(session, registry=registry)
+    return [{"server": spec.server, "tool": spec.name, "risk": str(spec.risk),
+             "policy": await harness._policy(spec.server, spec.name, spec)}
+            for spec in registry.discover()]
