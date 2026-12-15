@@ -41,6 +41,10 @@ class FakeLLM(BaseLLMClient):
 
 
 def resp(obj) -> LLMResponse:
+    if isinstance(obj, dict) and "steps" in obj:
+        for step in obj["steps"]:
+            step.setdefault("tools", [])
+            step.setdefault("expected", step["title"])
     content = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)
     return LLMResponse(content=content, model="glm-5.3",
                        prompt_tokens=10, completion_tokens=5, latency_ms=1)

@@ -83,7 +83,7 @@ class ChromaVectorStore(VectorStore):
     """chromadb 持久化向量库（collection = 知识库隔离单位）。
 
     - 持久化：PersistentClient 落盘 data_dir/chroma/，服务重启后恢复。
-    - 去重/一致性：同 chunk id upsert 覆盖；embedding 维度变化时重建 collection。
+    - 去重/一致性：同 chunk id upsert 覆盖；embedding 维度冲突时拒绝覆盖，需另选 collection。
     - 距离：cosine space，相似度 = 1 - distance。
     """
 
@@ -97,27 +97,21 @@ class ChromaVectorStore(VectorStore):
         self.dir.mkdir(parents=True, exist_ok=True)
         self.client = chromadb.PersistentClient(
             path=str(self.dir / "chroma"),
-            settings=ChromaSettings(anonymized_telemetry=False, allow_reset=True),
+            settings=ChromaSettings(anonymized_telemetry=False, allow_reset=False),
         )
         self.collection_name = collection_name
         self._dim: int | None = None
 
     # -------------------------------------------------------------- collection
     def _collection(self, dim: int | None = None):
-        """取/建 collection；dim 与已存不一致时重建（换模型/换维度后索引一致）。"""
+        """取/建 collection；dim 与已存不一致时拒绝（换模型/换维度后索引一致）。"""
         col = self.client.get_or_create_collection(
             self.collection_name,
             metadata={"hnsw:space": "cosine", "dim": dim or 0},
         )
         stored_dim = int((col.metadata or {}).get("dim") or 0)
         if dim is not None and stored_dim not in (0, dim):
-            logger.warning("向量维度变更 %d -> %d，重建 collection %s",
-                           stored_dim, dim, self.collection_name)
-            self.client.delete_collection(self.collection_name)
-            col = self.client.get_or_create_collection(
-                self.collection_name,
-                metadata={"hnsw:space": "cosine", "dim": dim},
-            )
+            raise ValueError("向量维度不匹配，请指定新集合并重新索引，原集合已保留")
         if dim is not None:
             self._dim = dim
         return col
@@ -144,6 +138,9 @@ class ChromaVectorStore(VectorStore):
             metadatas=[self._meta_of(c) for c in chunks],
         )
         return len(chunks)
+
+    def remove_chunks(self, ids):
+        self._collection().delete(ids=list(ids))
 
     def delete_doc(self, doc_id: str) -> int:
         col = self._collection()
@@ -178,7 +175,7 @@ class ChromaVectorStore(VectorStore):
         return sorted({c.doc_id for c in self.all_chunks() if c.doc_id})
 
     async def reembed(self, provider: BaseEmbeddingProvider) -> int:
-        """全量重算 embedding 并 upsert（维度变化时 _collection 自动重建）。"""
+        """全量重算 embedding 并 upsert（维度变化需新集合）。"""
         chunks = self.all_chunks()
         if not chunks:
             return 0
@@ -222,18 +219,29 @@ class FileVectorStore(VectorStore):
         self.dir.mkdir(parents=True, exist_ok=True)
         self.path = self.dir / "store.json"
         self._chunks: dict[str, StoredChunk] = {}
+        self._stamp = None
         self._load()
+
+    def _revision(self):
+        if not self.path.exists():
+            return None
+        st = self.path.stat()
+        return st.st_mtime_ns, st.st_size, st.st_ino
+
+    def _refresh(self):
+        if self._revision() != self._stamp:
+            self._load()
 
     def _load(self) -> None:
         if not self.path.exists():
             self._chunks = {}
             return
         try:
+            self._stamp = self._revision()
             data = json.loads(self.path.read_text("utf-8"))
             self._chunks = {c["id"]: StoredChunk(**c) for c in data.get("chunks", [])}
         except (json.JSONDecodeError, TypeError, KeyError) as exc:
-            logger.warning("向量库加载失败，按空库启动: %s", exc)
-            self._chunks = {}
+            raise ValueError("向量库损坏，已停止写入") from exc
 
     def _save(self) -> None:
         """原子写：临时文件 + os.replace。"""
@@ -243,6 +251,7 @@ class FileVectorStore(VectorStore):
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False)
             os.replace(tmp, self.path)
+            self._stamp = self._revision()
         except Exception:
             if os.path.exists(tmp):
                 os.unlink(tmp)
@@ -250,12 +259,20 @@ class FileVectorStore(VectorStore):
 
     # ------------------------------------------------------------------ 操作
     def upsert(self, chunks: list[StoredChunk]) -> int:
+        self._refresh()
         for c in chunks:
             self._chunks[c.id] = c
         self._save()
         return len(chunks)
 
+    def remove_chunks(self, ids):
+        self._refresh()
+        for cid in ids:
+            self._chunks.pop(cid, None)
+        self._save()
+
     def delete_doc(self, doc_id: str) -> int:
+        self._refresh()
         removed = [cid for cid, c in self._chunks.items() if c.doc_id == doc_id]
         for cid in removed:
             del self._chunks[cid]
@@ -264,15 +281,19 @@ class FileVectorStore(VectorStore):
         return len(removed)
 
     def all_chunks(self) -> list[StoredChunk]:
+        self._refresh()
         return list(self._chunks.values())
 
     def get(self, chunk_id: str) -> StoredChunk | None:
+        self._refresh()
         return self._chunks.get(chunk_id)
 
     def doc_ids(self) -> list[str]:
+        self._refresh()
         return sorted({c.doc_id for c in self._chunks.values()})
 
     async def reembed(self, provider: BaseEmbeddingProvider) -> int:
+        self._refresh()
         """文档重新向量化：全量 chunk 按当前 provider 重算（含维度校验）。"""
         chunks = list(self._chunks.values())
         if not chunks:
@@ -286,10 +307,13 @@ class FileVectorStore(VectorStore):
         return len(chunks)
 
     async def vector_search(self, query_embedding: list[float], top_k: int = 5) -> list[tuple[StoredChunk, float]]:
+        self._refresh()
         scored = []
         for c in self._chunks.values():
             if not c.embedding:
                 continue
+            if len(query_embedding) != len(c.embedding):
+                raise ValueError("向量长度不匹配，请重新索引")
             scored.append((c, cosine_similarity(query_embedding, c.embedding)))
         scored.sort(key=lambda x: x[1], reverse=True)
         return scored[:top_k]
@@ -302,6 +326,8 @@ def create_vector_store(data_dir: str | Path, backend: str = "auto",
         return FileVectorStore(data_dir)
     if backend == "chroma":
         return ChromaVectorStore(data_dir, collection_name)
+    if backend == "auto" and (Path(data_dir) / "store.json").exists() and not (Path(data_dir) / "chroma").exists():
+        return FileVectorStore(data_dir)
     if backend == "auto":
         try:
             import chromadb  # noqa: F401

@@ -115,6 +115,7 @@ class TasksService:
         model: str,
         skill_ids: list[str],
         idempotency_key: str | None,
+        files=(),
     ) -> TaskOut:
         if idempotency_key:
             existing = await self._idempotent_get(idempotency_key)
@@ -140,6 +141,9 @@ class TasksService:
             model=model,
             skill_ids=skill_ids,
         )
+        if files:
+            from app.services.project import import_sources
+            import_sources(task.id, files)
         # 会话 1:1 + 用户首条消息（先于 Run，docs/08 决策 #3）
         conv = await self.conversations.get_or_create_for_task(task)
         if description.strip():
@@ -199,6 +203,8 @@ class TasksService:
             if run.status not in TaskStatus.terminal():
                 run.status = TaskStatus.CANCELLED
                 run.finished_at = datetime.now(timezone.utc)
+                from app.agents.events import EventWriter
+                await EventWriter(self.session).log(run.id, "run.status", {"status": "cancelled"})
         return {"ok": True}
 
     async def list_messages(self, task_id: str, cursor: str | None) -> MessagePage:
