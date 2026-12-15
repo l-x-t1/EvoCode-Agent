@@ -32,6 +32,11 @@ def _deep_realpath(p: Path) -> Path:
     return Path(os.path.realpath(str(p)))
 
 
+def protected_name(name: str) -> bool:
+    name = name.casefold().rstrip(" .")
+    return name in {".git", ".env"} or name.startswith(".env.")
+
+
 class WorkspaceGuard:
     """每个任务一个授权工作区：WORKSPACE_BASE/<task_id>/。"""
 
@@ -40,10 +45,12 @@ class WorkspaceGuard:
         self.base.mkdir(parents=True, exist_ok=True)
 
     def task_root(self, task_id: str) -> Path:
+        if not task_id or task_id in (".", "..") or any(c in task_id for c in "/\\:"):
+            raise SecurityViolation("非法工作区标识")
         root = self.base / task_id
         root.mkdir(parents=True, exist_ok=True)
         root_r = _deep_realpath(root)
-        if root_r != root and not _is_within(root_r, self.base):
+        if root_r != root:
             raise SecurityViolation("工作区初始化失败")
         return root
 
@@ -52,7 +59,7 @@ class WorkspaceGuard:
         if not isinstance(user_path, str) or user_path.strip() == "":
             raise SecurityViolation("非法路径参数")
         p = PureWindowsPath(user_path)
-        if p.is_absolute() or user_path.startswith(("/", "\\\\")) or (len(user_path) > 1 and user_path[1] == ":"):
+        if ":" in user_path or p.root or p.is_absolute() or user_path.startswith(("/", "\\\\")) or (len(user_path) > 1 and user_path[1] == ":"):
             raise SecurityViolation("拒绝绝对路径")
         if any(part in ("..",) for part in p.parts):
             raise SecurityViolation("拒绝路径穿越")
@@ -65,6 +72,10 @@ class WorkspaceGuard:
         real = _deep_realpath(candidate)
         if not _is_within(real, root_r):
             raise SecurityViolation("拒绝符号链接逃逸")
+        if any(protected_name(part) for part in (*p.parts, *real.relative_to(root_r).parts)):
+            raise SecurityViolation("禁止访问工作区凭据与版本库元数据")
+        if real.is_file() and real.stat().st_nlink > 1:
+            raise SecurityViolation("拒绝多重硬链接文件")
         return candidate
 
 

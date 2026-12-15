@@ -73,6 +73,8 @@ async def _event_stream(run_id: str, start_seq: int) -> AsyncIterator[str]:
     heartbeat_seconds = float(settings.SSE_HEARTBEAT_SECONDS)
     poll_seconds = float(settings.SSE_POLL_SECONDS)
 
+    from app.core.metrics import stream_delta
+    stream_delta(1)
     last_sent = start_seq
     last_new_event_at = time.monotonic()  # 心跳计时基于最后一条新事件时刻
     terminal_quiet_rounds = 0
@@ -135,6 +137,22 @@ async def _event_stream(run_id: str, start_seq: int) -> AsyncIterator[str]:
     except (asyncio.CancelledError, GeneratorExit):
         # 客户端断开：静默退出，不写错误日志
         raise
+    finally:
+        stream_delta(-1)
+
+
+@router.get("")
+async def list_runs(page: int = Query(1, ge=1), size: int = Query(20, ge=1, le=100),
+                    status: TaskStatus | None = None, session: AsyncSession = Depends(get_db)):
+    from sqlalchemy import func
+    from app.services.tasks import to_run_out
+    query = select(AgentRun)
+    if status:
+        query = query.where(AgentRun.status == status)
+    total = await session.scalar(select(func.count()).select_from(query.subquery()))
+    rows = await session.scalars(query.order_by(AgentRun.created_at.desc(), AgentRun.id.desc())
+                                 .offset((page - 1) * size).limit(size))
+    return {"items": [to_run_out(run) for run in rows], "total": total, "page": page, "size": size}
 
 
 @router.get("/{run_id}", response_model=RunOut)
@@ -161,7 +179,7 @@ async def list_run_diffs(run_id: str, session: AsyncSession = Depends(get_db)) -
     return await RunsService(session).list_diffs(run_id)
 
 
-@router.get("/{run_id}/tests", response_model=TestResultListOut)
+@router.get("/{run_id}/tests", response_model=TestResultListOut, response_model_exclude_unset=True)
 async def list_run_tests(run_id: str, session: AsyncSession = Depends(get_db)) -> TestResultListOut:
     return await RunsService(session).list_tests(run_id)
 

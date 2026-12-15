@@ -7,6 +7,7 @@ diffs 与 tests 从事件溯源表 agent_execution_logs 读取（B3 执行流写
 from __future__ import annotations
 
 from app.core.exceptions import BizException
+from app.core.logging import redact
 from app.core.response import ErrorCode
 from app.repositories.runs import RunsRepository
 from app.schemas.common import (
@@ -78,7 +79,7 @@ class RunsService:
                     step_id=tc.plan_step_id,
                     server=tc.server,
                     tool=tc.tool,
-                    args=dict(tc.args or {}),
+                    args=redact(dict(tc.args or {})),
                     result_summary=tc.result_summary,
                     status=str(tc.status),
                     risk=str(tc.risk),
@@ -98,9 +99,11 @@ class RunsService:
         items: list[CodeDiffOut] = []
         for log in logs:
             payload = log.payload or {}
+            payload = payload.get("diff", payload)
             files = [
                 DiffFileOut(
                     path=f.get("path", ""),
+                    change=f.get("change", "modified"), truncated=bool(f.get("truncated")),
                     additions=int(f.get("additions", 0)),
                     deletions=int(f.get("deletions", 0)),
                     patch=str(f.get("patch", "")),
@@ -108,7 +111,7 @@ class RunsService:
                 for f in payload.get("files", [])
             ]
             items.append(CodeDiffOut(
-                id=log.id,
+                id=payload.get("id", log.id),
                 run_id=log.run_id,
                 files=files,
                 created_at=log.created_at,
@@ -121,8 +124,9 @@ class RunsService:
         items: list[TestResultOut] = []
         for log in logs:
             payload = log.payload or {}
+            payload = payload.get("result", payload)
             items.append(TestResultOut(
-                id=log.id,
+                id=payload.get("id", log.id),
                 run_id=log.run_id,
                 passed=int(payload.get("passed", 0)),
                 failed=int(payload.get("failed", 0)),
@@ -135,6 +139,8 @@ class RunsService:
                     )
                     for f in payload.get("failures", [])
                 ],
+                # Preserve the legacy wire format when no process metadata was recorded.
+                **{k: payload[k] for k in ("command", "exitCode", "timedOut") if k in payload},
                 log_tail=payload.get("logTail"),
                 created_at=log.created_at,
             ))

@@ -64,13 +64,14 @@ class AnswerResult:
 class RagService:
     """单例由 get_rag_service 提供；语料持久化由 VectorStore 实现（file/chroma）。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, store=None, provider=None, offline=False) -> None:
+        self.offline = offline
         settings = get_settings()
-        self.store: VectorStore = create_vector_store(
+        self.store: VectorStore = store or create_vector_store(
             settings.RAG_DATA_DIR, backend=settings.RAG_VECTOR_STORE,
             collection_name=settings.RAG_CHROMA_COLLECTION,
         )
-        self.provider = get_embedding_provider()
+        self.provider = provider or get_embedding_provider()
         self.retriever = HybridRetriever(
             self.store, self.provider,
             rrf_k=settings.RAG_RRF_K, candidate_k=max(settings.RAG_TOPK * 3, 10),
@@ -94,8 +95,11 @@ class RagService:
             id=c.id, doc_id=c.doc_id, doc_title=c.doc_title, index=c.index,
             text=c.text, source=c.source, meta=dict(c.meta), embedding=vec,
         ) for c, vec in zip(chunks, vectors, strict=True)]
-        self.store.delete_doc(doc_id)
+        previous = {c.id for c in self.store.all_chunks() if c.doc_id == doc_id}
         self.store.upsert(stored)
+        stale = previous - {c.id for c in stored}
+        if stale:
+            self.store.remove_chunks(stale)
         self.retriever.notify_corpus_changed()
         logger.info("文档导入完成 doc=%s chunks=%d provider=%s",
                     doc_id, len(stored), self.provider.name)
@@ -110,8 +114,9 @@ class RagService:
     async def reindex(self) -> int:
         """文档重新向量化（修订要求）：换模型/换维度后全量重算。"""
         # provider 可能在 key 配置后发生变化：刷新
-        self.provider = get_embedding_provider()
-        n = await self.store.reembed(self.provider)
+        provider = get_embedding_provider()
+        n = await self.store.reembed(provider)
+        self.retriever.provider = self.provider = provider
         self.retriever.notify_corpus_changed()
         return n
 
@@ -176,13 +181,13 @@ class RagService:
         citations = self._citations(hits)
 
         client = get_llm_client()
-        if not client.configured:
+        if self.offline or not client.configured:
             # 抽取式回退：如实标注未走模型；引用仅指向真实检索到的 chunk
             excerpt = best.text[:600]
             return AnswerResult(
                 query=query,
                 answer=(f"（未配置 GLM_API_KEY，以下为检索证据原文抽取，非模型生成）\n{excerpt}"),
-                mode="extractive", citations=citations,
+                mode="extractive", citations=citations[:1],
                 degraded_channels=best.meta.get("degradedChannels", []),
             )
         system = (
@@ -201,7 +206,7 @@ class RagService:
             return AnswerResult(
                 query=query,
                 answer=(f"（模型调用失败，以下为检索证据原文抽取，非模型生成）\n{excerpt}"),
-                mode="extractive", citations=citations,
+                mode="extractive", citations=citations[:1],
             )
         # 引用校验：[n] 必须落在真实证据范围内，否则剥离（不存在的引用必须拒绝）
         valid = set(range(1, len(hits) + 1))
@@ -212,7 +217,10 @@ class RagService:
                              lambda m: m.group(0) if int(m.group(0)[1:-1]) in valid else "",
                              resp.content)
         used = sorted({int(m) for m in re.findall(r"\[(\d{1,2})\]", answer_text)})
-        cited = [c for c in citations if c.n in used] or (citations[:1] if used == [] else [])
+        if not used or "证据不足，无法回答" in answer_text:
+            return AnswerResult(query=query, answer=None, mode="refusal", invalid_citations=invalid,
+                                refusal="未提供有效证据引用")
+        cited = [c for c in citations if c.n in used]
         return AnswerResult(
             query=query, answer=answer_text.strip(), mode="llm",
             citations=cited, invalid_citations=invalid,
