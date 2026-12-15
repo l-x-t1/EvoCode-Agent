@@ -224,11 +224,14 @@ async def test_mcp_discover_real_connection(app_client: AsyncClient, deps_availa
     assert {t["name"] for t in srv["tools"]} >= {"list_files", "read_text", "echo"}
 
 
-async def test_mcp_call_real_roundtrip(app_client: AsyncClient, deps_available: bool, tmp_path):
+async def test_mcp_call_real_roundtrip(app_client: AsyncClient, deps_available: bool, tmp_path, monkeypatch):
     """真实工具调用：echo 回显 + list_files 列出沙箱文件。"""
     if not deps_available:
         pytest.skip("PG/Redis 未启动")
-    (tmp_path / "sample.txt").write_text("调用链路验证", encoding="utf-8")
+    from app.core.security import WorkspaceGuard
+    monkeypatch.setattr(get_settings(), "WORKSPACE_BASE", str(tmp_path))
+    dedicated = WorkspaceGuard(get_settings().WORKSPACE_BASE).task_root("mcp")
+    (dedicated / "sample.txt").write_text("调用链路验证", encoding="utf-8")
     await _put_mcp_server(app_client, tmp_path)
     r = await app_client.post("/api/v1/settings/mcp/srv-demo/call",
                               json={"name": "echo", "args": {"text": "mcp-call-ok"}})

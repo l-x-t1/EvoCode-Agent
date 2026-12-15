@@ -11,7 +11,7 @@ from app.core.enums import AgentRole, TaskStatus
 from app.core.exceptions import BizException
 from app.core.response import ErrorCode
 from app.models.conversation import Message
-from app.models.execution import ToolCall
+from app.models.execution import ToolCall, AgentExecutionLog
 from app.models.task import AgentRun, Plan, PlanStep
 from app.schemas.workflow import (
     WorkflowEdgeOut,
@@ -98,11 +98,14 @@ async def _graph_for_run(session: AsyncSession, run: AgentRun) -> WorkflowGraphO
     if run_status == "failed" and (run.replan_count or 0) >= 2:
         replanner_status = "failed"
 
+    usage = (await session.scalars(select(AgentExecutionLog.payload).where(
+        AgentExecutionLog.run_id == run.id,
+        AgentExecutionLog.event_type.in_(["model.completed", "model.failed"])))).all()
+
     def _m(agent: str, tool_calls_count: int = 0) -> WorkflowNodeMetrics:
-        ss = by_agent.get(agent, [])
-        duration = sum(s.attempt * 100 for s in ss)  # 无步骤级耗时列，以尝试次数近似（如实）
+        calls = [record for record in usage if record.get("agent") == agent]
         return WorkflowNodeMetrics(
-            durationMs=duration, tokens=0,
+            durationMs=sum(t["latencyMs"] for t in calls), tokens=sum(t.get("tokens", 0) for t in calls),
             messages=message_counts.get(agent, 0), toolCalls=tool_calls_count)
 
     nodes_spec = [

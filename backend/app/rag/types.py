@@ -25,6 +25,7 @@ class ParsedDocument:
     filename: str
     title: str
     blocks: list[DocBlock] = field(default_factory=list)
+    images: list[dict] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)   # 解析异常/质量提示（如实记录）
 
     @property
