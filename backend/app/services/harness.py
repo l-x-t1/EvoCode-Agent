@@ -41,6 +41,7 @@ from app.core.exceptions import BizException
 from app.core.response import ErrorCode
 from app.core.security import WorkspaceGuard
 from app.core.logging import get_logger
+from app.core.logging import redact
 from app.models.execution import AgentExecutionLog, Approval, ToolCall
 from app.models.task import AgentRun, AgentTask
 from app.models.misc import Setting
@@ -50,6 +51,14 @@ from app.tools.registry import ToolRegistry, build_default_registry
 logger = get_logger(__name__)
 
 _VALID_POLICIES = ("auto", "require_approval", "disabled")
+
+
+def permission_map(value: dict) -> dict[str, str]:
+    result = {k: v for k, v in value.items() if isinstance(v, str)}
+    for item in value.get("permissions", []) or []:
+        if isinstance(item, dict) and item.get("policy") in _VALID_POLICIES:
+            result[f"{item.get('server')}.{item.get('tool')}"] = item["policy"]
+    return result
 
 
 def _tc_payload(tc: ToolCall) -> dict:
@@ -96,21 +105,37 @@ async def _emit_diff_event(session_add_log, run_id: str, tc: ToolCall, result: T
     out = result.output or {}
     prev = out.get("previousContent") or ""
     new = out.get("content") or ""
-    if prev == new:
+    change = "deleted" if out.get("deleted") else (
+        "added" if out.get("previousContent") is None else "modified")
+    if prev == new and change == "modified" and not out.get("truncated"):
         return
+    # Git splits text on LF only. Retain CR bytes and flag a missing final newline.
+    from io import StringIO
+    from pathlib import Path
+
+    path = Path(out["path"]).as_posix()
     diff_lines = list(difflib.unified_diff(
-        prev.splitlines(), new.splitlines(),
-        fromfile=f"a/{out.get('path')}", tofile=f"b/{out.get('path')}", lineterm="",
+        StringIO(prev).readlines(), StringIO(new).readlines(),
+        fromfile="/dev/null" if change == "added" else f"a/{path}",
+        tofile="/dev/null" if change == "deleted" else f"b/{path}",
     ))
-    patch = "\n".join(diff_lines[:2000])
-    additions = sum(1 for l in diff_lines if l.startswith("+") and not l.startswith("+++"))
-    deletions = sum(1 for l in diff_lines if l.startswith("-") and not l.startswith("---"))
+    patch = "".join(
+        line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
+        for line in diff_lines[:2000]
+    ).removesuffix("\n")
+    if not diff_lines and change in ("added", "deleted"):
+        # Unified diff has no hunks for empty files. Git needs an explicit file mode.
+        mode = "new file" if change == "added" else "deleted file"
+        patch = f"diff --git a/{path} b/{path}\n{mode} mode 100644"
+    additions = sum(1 for l in diff_lines[2:] if l.startswith("+"))
+    deletions = sum(1 for l in diff_lines[2:] if l.startswith("-"))
     await session_add_log(run_id, "code.diff.created", {
         "diff": {
             "id": f"diff_{tc.id}",
             "runId": run_id,
             "files": [{"path": out.get("path", ""), "additions": additions,
-                        "deletions": deletions, "patch": patch}],
+                        "deletions": deletions, "patch": patch, "change": change,
+                        "truncated": bool(out.get("truncated") or len(diff_lines) > 2000)}],
             "createdAt": (tc.created_at.isoformat() if tc.created_at else None),
         },
         "toolCallId": tc.id,
@@ -124,10 +149,14 @@ async def _emit_test_event(session_add_log, run_id: str, tc: ToolCall, result: T
         "result": {
             "id": f"test_{tc.id}",
             "runId": run_id,
+            "exitCode": out.get("exitCode"),
+            "command": out.get("command"),
+            "runner": out.get("runner"),
+            "timedOut": out.get("timedOut", False),
             "passed": int(out.get("passed", 0)),
             "failed": int(out.get("failed", 0)),
             "skipped": int(out.get("skipped", 0)),
-            "failures": [],
+            "failures": [] if result.ok else [{"name": "pytest", "message": result.summary}],
             "logTail": (out.get("logTail") or "")[-4000:],
             "createdAt": (tc.created_at.isoformat() if tc.created_at else None),
         },
@@ -172,12 +201,14 @@ class HarnessService:
         row = (await self.session.execute(select(Setting).where(Setting.key == "permissions"))).scalar_one_or_none()
         if row is None or not isinstance(row.value, dict):
             return {}
-        return {k: v for k, v in row.value.items() if isinstance(v, str)}
+        return permission_map(row.value)
 
     async def _policy(self, server: str, name: str, spec: ToolSpec) -> str:
         """权限判定：settings 覆盖 > registry 默认矩阵（docs/05 §7）。"""
         override = await self._permission_overrides()
         policy = override.get(f"{server}.{name}")
+        if policy != "disabled" and (spec.risk == RiskLevel.DANGEROUS or spec.full_name == "workspace.run_tests"):
+            return "require_approval"
         if policy in _VALID_POLICIES:
             return policy
         return self.registry.default_policy(spec)
@@ -194,7 +225,7 @@ class HarnessService:
 
     async def _add_log(self, run_id: str, event_type: str, payload: dict) -> AgentExecutionLog:
         """写一行事件溯源日志（seq 自增；不 commit，随请求事务提交）。"""
-        row = AgentExecutionLog(run_id=run_id, seq=await self._next_seq(run_id), event_type=event_type, payload=payload)
+        row = AgentExecutionLog(run_id=run_id, seq=await self._next_seq(run_id), event_type=event_type, payload=redact(payload))
         self.session.add(row)
         await self.session.flush()
         return row
@@ -260,6 +291,59 @@ class HarnessService:
             logger.warning("幂等键写入失败: %s", exc)
 
     # ------------------------------------------------------------------ execute
+    async def _start_call(self, run, spec, args, plan_step_id):
+        server, tool = spec.server, spec.name
+        tc = ToolCall(
+            run_id=run.id,
+            plan_step_id=plan_step_id,
+            server=server,
+            tool=tool,
+            args=args,
+            status=ToolCallStatus.RUNNING,
+            risk=spec.risk,
+        )
+        self.session.add(tc)
+        await self.session.flush()
+        await self._add_log(run.id, "tool.call.started", {
+            "toolCallId": tc.id,
+            "tool": spec.full_name,
+            "args": args,
+            "toolCall": _tc_payload(tc),
+        })
+
+        return tc
+
+    async def execute_parallel_reads(self, run, task, calls, step_id):
+        """Validate the whole batch before starting anything. No concurrent session access."""
+        if not isinstance(calls, list) or not 2 <= len(calls) <= 4:
+            raise ToolArgError("并行读取仅接受 2 至 4 个独立子任务")
+        ready = []
+        for call in calls:
+            if (not isinstance(call, dict) or call.get("server") != "workspace"
+                    or call.get("tool") not in ("read_file", "list_dir", "search_code")):
+                raise ToolArgError("仅允许并行读取文件、列目录或搜索代码")
+            try:
+                spec = self.registry.get("workspace", call["tool"])
+            except KeyError:
+                raise ToolArgError("工具未注册") from None
+            if spec.risk != RiskLevel.SAFE or await self._policy(spec.server, spec.name, spec) != "auto":
+                raise ToolArgError("该工具未获准自动执行，请逐次调用")
+            args = validate_args(spec, call.get("args", {}))
+            if args.get("also"):
+                raise ToolArgError("不允许嵌套并行调用")
+            ready.append((spec, args))
+        count = await self.session.scalar(select(func.count(ToolCall.id)).where(ToolCall.run_id == run.id))
+        maximum = get_settings().TOOL_MAX_STEPS
+        if maximum >= 0 and count + len(ready) > maximum:
+            raise ToolArgError("并行读取超出本次运行的执行预算")
+        ctx = self._build_ctx(run, task)
+        rows = [await self._start_call(run, spec, args, step_id) for spec, args in ready]
+        attempts = await self._attempts()
+        results = await asyncio.gather(*(self._invoke(spec, ctx, args, attempts) for spec, args in ready))
+        extra = {"parallelGroup": rows[0].id}
+        return [await self._finish_call(run, spec, row, extra, *result)
+                for (spec, _), row, result in zip(ready, rows, results, strict=True)]
+
     async def execute_tool(
         self,
         run: AgentRun,
@@ -282,32 +366,24 @@ class HarnessService:
             return await self._reject_disabled(run, server, tool, spec, args, plan_step_id)
 
         # b) Redis 幂等
-        replay = await self._idem_lookup(run, server, tool, args)
+        # 编排器的每轮决策都要计数，写入后的读和测试必须重新执行。
+        replay = (await self._idem_lookup(run, server, tool, args)
+                  if policy == "auto" and plan_step_id is None else None)
         if replay is not None:
             return replay
 
         # c) 建 ToolCall(running) + tool.call.started
-        tc = ToolCall(
-            run_id=run.id,
-            plan_step_id=plan_step_id,
-            server=server,
-            tool=tool,
-            args=args,
-            status=ToolCallStatus.RUNNING,
-            risk=spec.risk,
-        )
-        self.session.add(tc)
-        await self.session.flush()
-        await self._add_log(run.id, "tool.call.started", {
-            "toolCallId": tc.id,
-            "tool": spec.full_name,
-            "args": args,
-            "toolCall": _tc_payload(tc),
-        })
+        tc = await self._start_call(run, spec, args, plan_step_id)
+
+        try:
+            validate_args(spec, args)
+        except ToolArgError as exc:
+            return await self._fail_no_retry(tc, run, spec, f"参数校验失败：{exc}",
+                                              reason="invalid_args", error=str(exc), extra={})
 
         # d) 审批闸门：不执行，挂起等待人工决策
         if policy == "require_approval":
-            summary = f"{spec.description}：{json.dumps(args, ensure_ascii=False, default=str)[:200]}"
+            summary = f"{spec.description}：{json.dumps(redact(args), ensure_ascii=False, default=str)[:200]}"
             apv = Approval(
                 run_id=run.id,
                 tool_call_id=tc.id,
@@ -338,7 +414,7 @@ class HarnessService:
         # e) 直接执行（auto）
         ctx = self._build_ctx(run, task)
         outcome = await self._run(run, spec, ctx, args, tc)
-        if outcome.status in ("succeeded", "failed"):
+        if plan_step_id is None and outcome.status == "succeeded":
             await self._idem_store(run, server, tool, args, tc.id)
         return outcome
 
@@ -358,10 +434,11 @@ class HarnessService:
         )
         self.session.add(tc)
         await self.session.flush()
-        await self._add_log(run.id, "tool.call.started", {"toolCallId": tc.id, "tool": f"{server}.{tool}", "args": args})
+        await self._add_log(run.id, "tool.call.started", {"toolCallId": tc.id, "toolCall": _tc_payload(tc), "tool": f"{server}.{tool}", "args": args})
         await self._add_log(run.id, "tool.call.failed", {
             "toolCallId": tc.id,
             "tool": f"{server}.{tool}",
+            "toolCall": _tc_payload(tc),
             "reason": "tool_not_registered",
             "error": f"工具未注册: {server}.{tool}",
         })
@@ -383,10 +460,11 @@ class HarnessService:
         )
         self.session.add(tc)
         await self.session.flush()
-        await self._add_log(run.id, "tool.call.started", {"toolCallId": tc.id, "tool": spec.full_name, "args": args})
+        await self._add_log(run.id, "tool.call.started", {"toolCallId": tc.id, "toolCall": _tc_payload(tc), "tool": spec.full_name, "args": args})
         await self._add_log(run.id, "tool.call.failed", {
             "toolCallId": tc.id,
             "tool": spec.full_name,
+            "toolCall": _tc_payload(tc),
             "reason": "tool_disabled",
         })
         return ToolExecutionOutcome(status="rejected", tool_call_id=tc.id, summary="权限拒绝：工具已禁用")
@@ -423,66 +501,64 @@ class HarnessService:
                     tc, run, spec, "已达最大执行步数限制", reason="max_steps_exceeded", error=None, extra=extra
                 )
 
-        attempts = 1 + max(0, settings.TOOL_MAX_RETRIES)
-        start = time.perf_counter()
-        last_error: str | None = None
-        executed_attempts = 0
+        attempts = await self._attempts()
+        if spec.risk == RiskLevel.DANGEROUS or spec.full_name == "workspace.run_tests":
+            attempts = 1
+        outcome = await self._invoke(spec, ctx, args, attempts)
+        return await self._finish_call(run, spec, tc, extra, *outcome)
 
+    async def _attempts(self):
+        system = await self.session.scalar(select(Setting).where(Setting.key == "system"))
+        retries = get_settings().TOOL_MAX_RETRIES
+        if system and type(system.value.get("maxRetries")) is int:
+            retries = system.value["maxRetries"]
+        return 1 + max(0, min(retries, 5))
+
+    @staticmethod
+    async def _invoke(spec, ctx, args, attempts):
+        start = time.perf_counter()
+        result = None
+        error = None
         for attempt in range(1, attempts + 1):
-            executed_attempts = attempt
             try:
-                result: ToolResult = await asyncio.wait_for(spec.handler(ctx, args), timeout=ctx.timeout_seconds)
-            except (asyncio.TimeoutError, TimeoutError):
-                last_error = "执行超时"
-            except Exception as exc:  # noqa: BLE001 - 工具层任意异常均计入重试
-                last_error = f"{type(exc).__name__}: {exc}"
+                result = await asyncio.wait_for(spec.handler(ctx, args), timeout=ctx.timeout_seconds)
+                if (not isinstance(result, ToolResult) or type(result.ok) is not bool
+                        or not isinstance(result.output, dict) or not isinstance(result.summary, str)):
+                    raise ToolArgError("工具返回结构无效")
+                json.dumps(result.output, allow_nan=False)
+            except TimeoutError:
+                result, error = None, "执行超时"
+            except Exception as exc:
+                result, error = None, f"{type(exc).__name__}: {exc}"
             else:
+                result.summary = redact(result.summary)
+                result.output = redact(result.output)
                 if result.ok:
-                    duration_ms = int((time.perf_counter() - start) * 1000)
-                    tc.status = ToolCallStatus.SUCCEEDED
-                    tc.result_summary = result.summary
-                    tc.result = result.output
-                    tc.duration_ms = duration_ms
-                    await self._add_log(run.id, "tool.call.completed", {
-                        "toolCallId": tc.id,
-                        "tool": spec.full_name,
-                        "summary": result.summary,
-                        "attempts": attempt,
-                        "durationMs": duration_ms,
-                        "toolCall": _tc_payload(tc),
-                        **extra,
-                    })
-                    # B3：语义事件（前端 runStore 消费 code.diff.created / test.finished）
-                    full_name = f"{spec.server}.{spec.name}"
-                    if full_name == "workspace.write_file":
-                        await _emit_diff_event(self._add_log, run.id, tc, result)
-                    elif full_name == "workspace.run_tests":
-                        await _emit_test_event(self._add_log, run.id, tc, result)
-                    return ToolExecutionOutcome(
-                        status="succeeded",
-                        tool_call_id=tc.id,
-                        result=result.output,
-                        summary=result.summary,
-                    )
-                last_error = result.error or f"工具返回失败: {result.summary}"
-            # 失败重试间隔（非最后一轮才需要 sleep）
+                    break
+                error = result.error or f"工具返回失败: {result.summary}"
             if attempt < attempts:
                 await asyncio.sleep(0.1 * attempt)
+        return result, error, attempt, int((time.perf_counter()-start)*1000)
 
-        duration_ms = int((time.perf_counter() - start) * 1000)
-        tc.status = ToolCallStatus.FAILED
-        tc.result_summary = last_error or "执行失败"
+    async def _finish_call(self, run, spec, tc, extra, result, error, attempts, duration_ms):
+        ok = result is not None and result.ok
+        tc.status = ToolCallStatus.SUCCEEDED if ok else ToolCallStatus.FAILED
+        tc.result_summary = result.summary if ok else redact(error or "执行失败")
         tc.duration_ms = duration_ms
-        await self._add_log(run.id, "tool.call.failed", {
-            "toolCallId": tc.id,
-            "tool": spec.full_name,
-            "attempts": executed_attempts,
-            "error": tc.result_summary,
-            "durationMs": duration_ms,
-            "toolCall": _tc_payload(tc),
-            **extra,
-        })
-        return ToolExecutionOutcome(status="failed", tool_call_id=tc.id, summary=tc.result_summary or "")
+        if result and (ok or spec.full_name == "workspace.run_tests"):
+            tc.result = result.output
+        payload = {"toolCallId": tc.id, "tool": spec.full_name, "attempts": attempts,
+                   "durationMs": duration_ms, "toolCall": _tc_payload(tc), **extra}
+        if ok:
+            await self._add_log(run.id, "tool.call.completed", {**payload, "summary": result.summary})
+            if spec.full_name in {"workspace.write_file", "workspace.delete_file"}:
+                await _emit_diff_event(self._add_log, run.id, tc, result)
+        if result and spec.full_name == "workspace.run_tests":
+            await _emit_test_event(self._add_log, run.id, tc, result)
+        if not ok:
+            await self._add_log(run.id, "tool.call.failed", {**payload, "error": tc.result_summary})
+        return ToolExecutionOutcome(status="succeeded" if ok else "failed", tool_call_id=tc.id,
+                                    result=tc.result or {}, summary=tc.result_summary or "")
 
     async def _fail_no_retry(
         self,
@@ -501,6 +577,7 @@ class HarnessService:
         await self._add_log(run.id, "tool.call.failed", {
             "toolCallId": tc.id,
             "tool": spec.full_name,
+            "toolCall": _tc_payload(tc),
             "reason": reason,
             "error": error,
             **extra,
@@ -555,7 +632,15 @@ class HarnessService:
                 details={"currentStatus": str(tc.status.value if hasattr(tc.status, "value") else tc.status)},
             )
         run, task = await self._load_run_task(tc.run_id)
-        spec = self.registry.get(tc.server, tc.tool)
+        try:
+            spec = self.registry.get(tc.server, tc.tool)
+        except KeyError:
+            tc.status = ToolCallStatus.FAILED
+            tc.result_summary = "工具已撤销"
+            await self._add_log(run.id, "tool.call.failed", {"toolCall": _tc_payload(tc)})
+            return ToolExecutionOutcome(status="failed", tool_call_id=tc.id, summary=tc.result_summary)
+        if await self._policy(tc.server, tc.tool, spec) == "disabled":
+            return await self._fail_no_retry(tc, run, spec, "权限已撤销", reason="tool_disabled", error=None, extra={})
         ctx = self._build_ctx(run, task)
         return await self._run(run, spec, ctx, tc.args, tc, extra_log={"approvalResolved": True})
 

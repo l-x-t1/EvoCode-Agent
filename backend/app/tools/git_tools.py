@@ -21,6 +21,11 @@ def _guard(ctx: ToolContext) -> WorkspaceGuard:
     return WorkspaceGuard(ctx.workspace)
 
 
+def _local_repo(ctx: ToolContext) -> bool:
+    metadata = ctx.workspace / ".git"
+    return not metadata.is_symlink() and not metadata.is_junction() and metadata.is_dir()
+
+
 def _is_not_repo(run) -> bool:
     blob = ((run.stderr or "") + (run.stdout or "")).lower()
     return "not a git repository" in blob
@@ -48,6 +53,8 @@ _STATUS_SPEC = ToolSpec(
 async def _git_status(ctx: ToolContext, args: dict) -> ToolResult:
     args = validate_args(_STATUS_SPEC, args)
     _guard(ctx)  # 确保工作区目录存在（git 子进程需要有效 cwd）
+    if not _local_repo(ctx):
+        return ToolResult(ok=False, summary="git status 失败", error="工作区不是 git 仓库")
     argv = ["git", "status", "--porcelain"]
     _WHITELIST.assert_allowed(argv)
 
@@ -99,7 +106,9 @@ _DIFF_SPEC = ToolSpec(
 async def _git_diff(ctx: ToolContext, args: dict) -> ToolResult:
     args = validate_args(_DIFF_SPEC, args)
     _guard(ctx)  # 确保工作区目录存在
-    argv = ["git", "diff"]
+    if not _local_repo(ctx):
+        return ToolResult(ok=False, summary="git diff 失败", error="工作区不是 git 仓库")
+    argv = ["git", "diff", "--no-ext-diff", "--no-textconv"]
     path = args.get("path")
     if path is not None:
         resolved = WorkspaceGuard(ctx.workspace).resolve(ctx.workspace, path)

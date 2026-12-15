@@ -17,7 +17,15 @@ _CHROMA_NOTE = "chroma 未启用（P3 引入依赖）"
 
 
 def _probe_chroma() -> DependencyHealth:
-    """Chroma P3 才启用：如实报告 disabled，不虚构连接状态。"""
+    from app.rag.service import _rag_service
+    import time
+    if _rag_service and _rag_service.store.backend == "chroma":
+        start = time.perf_counter()
+        try:
+            _rag_service.store.client.heartbeat()
+            return DependencyHealth(status="ok", latencyMs=int((time.perf_counter()-start)*1000))
+        except Exception:
+            return DependencyHealth(status="error", latencyMs=int((time.perf_counter()-start)*1000))
     return DependencyHealth(status="disabled", latencyMs=0)
 
 
