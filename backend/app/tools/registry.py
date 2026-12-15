@@ -2,7 +2,7 @@
 
 权限矩阵（docs/05 §7：auto / require_approval / disabled）默认值：
 - 只读工具（read_file/list_dir/search_code/git_status/git_diff）→ auto
-- run_tests（执行工作区代码）→ auto（risk=gated，可在 settings.permissions 覆盖）
+- run_tests（执行工作区代码）→ require_approval（宿主机执行）
 - write_file（写入工作区文件）→ require_approval（risk=dangerous，审批闸门）
 覆盖方式：settings 表 key='permissions'，值为
 { "workspace.write_file": "require_approval", ... }（Harness 读取）。
@@ -17,8 +17,9 @@ DEFAULT_POLICIES: dict[str, str] = {
     "workspace.read_file": "auto",
     "workspace.list_dir": "auto",
     "workspace.search_code": "auto",
+    "workspace.knowledge_search": "auto",
     "workspace.write_file": "require_approval",
-    "workspace.run_tests": "auto",
+    "workspace.run_tests": "require_approval",
     "git.git_status": "auto",
     "git.git_diff": "auto",
 }
@@ -27,6 +28,14 @@ DEFAULT_POLICIES: dict[str, str] = {
 class ToolRegistry:
     def __init__(self) -> None:
         self._specs: dict[str, ToolSpec] = {}
+
+    def replace_mcp(self, additions, revision):
+        active = {k: v for k, v in self._specs.items() if k not in getattr(self, "_mcp_keys", set())}
+        if active.keys() & additions._specs.keys():
+            raise ValueError("MCP 工具名冲突")
+        self._specs = active | additions._specs
+        self._mcp_keys = set(additions._specs)
+        self.mcp_revision = revision
 
     def register(self, spec: ToolSpec) -> None:
         if spec.full_name in self._specs:

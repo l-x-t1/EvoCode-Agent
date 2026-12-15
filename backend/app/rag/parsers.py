@@ -223,6 +223,7 @@ def _parse_pdf(filename: str, data: bytes) -> ParsedDocument:
 
     blocks: list[DocBlock] = []
     extra_warnings: list[str] = []
+    images = []
     try:
         with pymupdf.open(stream=data, filetype="pdf") as doc:
             if doc.needs_pass:
@@ -237,7 +238,21 @@ def _parse_pdf(filename: str, data: bytes) -> ParsedDocument:
             if doc.page_count == 0:
                 raise ValueError("空或损坏的 PDF（0 页）")
             for i in range(doc.page_count):
-                page_text = doc[i].get_text("text").strip()
+                images.extend({"page": i + 1, "xref": image[0], "width": image[2], "height": image[3]}
+                              for image in doc[i].get_images())
+                page = doc[i]
+                lines = [(line["bbox"], "".join(s["text"] for s in line["spans"]))
+                         for b in page.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT)["blocks"]
+                         for line in b.get("lines", [])]
+                mid = page.rect.width / 2
+                left = [line for line in lines if line[0][2] < mid]
+                right = [line for line in lines if line[0][0] >= mid]
+                page_text = page.get_text("text").strip()
+                if (min(len(left), len(right)) >= 2 and len(left)+len(right) == len(lines)
+                        and max(min(b[1] for b, _ in col) for col in [left, right])
+                        < min(max(b[3] for b, _ in col) for col in [left, right])):
+                    page_text = "\n".join(text for col in (left, right)
+                                          for _, text in sorted(col, key=lambda l: l[0][1]))
                 if page_text:
                     blocks.append(DocBlock("paragraph", page_text, page=i + 1))
     except ValueError:
@@ -248,7 +263,7 @@ def _parse_pdf(filename: str, data: bytes) -> ParsedDocument:
         filename=filename,
         title=_stem(filename),
         blocks=blocks,
-        warnings=extra_warnings,
+        warnings=extra_warnings, images=images,
     )
 
 
@@ -285,7 +300,9 @@ def _parse_docx(filename: str, data: bytes) -> ParsedDocument:
             rows = [r for r in rows if any(c for c in r)]
             if rows:
                 blocks.append(DocBlock("table", "", rows=rows))
-    return ParsedDocument(filename=filename, title=_stem(filename), blocks=blocks)
+    images = [{"index": i, "width": int(shape.width), "height": int(shape.height)}
+              for i, shape in enumerate(document.inline_shapes)]
+    return ParsedDocument(filename=filename, title=_stem(filename), blocks=blocks, images=images)
 
 
 # --------------------------------------------------------------------------- xlsx

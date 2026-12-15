@@ -153,22 +153,30 @@ class HybridRetriever:
 
     async def _vector_channel(self, query: str) -> tuple[list[tuple[str, float]], bool]:
         """向量通道；异常时返回 ([], False)（降级）。"""
-        try:
-            qvec = (await self.provider.embed_texts([query]))[0]
-            hits = await self.store.vector_search(qvec, top_k=self.candidate_k)
-        except BizException as exc:
-            logger.warning("向量检索通道不可用，降级为 BM25 单路: %s", exc)
-            return [], False
-        except Exception as exc:  # provider/存储异常都不应让整条检索失败
-            logger.warning("向量检索通道异常，降级为 BM25 单路: %s", exc)
-            return [], False
-        return [(c.id, score) for c, score in hits], True
+        import asyncio
+        import httpx
+        for attempt in range(2):
+            try:
+                qvec = (await self.provider.embed_texts([query]))[0]
+                hits = await self.store.vector_search(qvec, top_k=self.candidate_k)
+                return [(c.id, score) for c, score in hits], True
+            except Exception as exc:
+                transient = (isinstance(exc, (OSError, TimeoutError, httpx.TransportError))
+                             or isinstance(exc, BizException) and exc.status_code in (429, 502, 503, 504))
+                if transient and not attempt:
+                    await asyncio.sleep(0.15)
+                    continue
+                logger.warning("向量检索失败，降级 BM25: %s", type(exc).__name__)
+                return [], False
 
     async def search(self, query: str, top_k: int = 5) -> list[RetrievedChunk]:
         if not query.strip():
             return []
         # 1) 向量路（失败自动降级，meta 如实标注）
         vector_ranked, vector_ok = await self._vector_channel(query)
+        # 文件库可能被另一个服务实例更新。
+        if self.store.backend == "file":
+            self._rebuild_bm25()
         # 2) BM25 路
         bm25_ranked = self.bm25.search(query, top_k=self.candidate_k)
         if not vector_ok and not bm25_ranked:
