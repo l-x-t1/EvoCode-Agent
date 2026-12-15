@@ -9,6 +9,7 @@ from __future__ import annotations
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.logging import redact
 from app.models.execution import AgentExecutionLog
 
 
@@ -25,7 +26,7 @@ class EventWriter:
     async def log(self, run_id: str, event_type: str, payload: dict) -> AgentExecutionLog:
         row = AgentExecutionLog(
             run_id=run_id, seq=await self.next_seq(run_id),
-            event_type=event_type, payload=payload,
+            event_type=event_type, payload=redact(payload),
         )
         self.session.add(row)
         await self.session.flush()

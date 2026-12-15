@@ -58,7 +58,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def on_validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
         # 兼容不同 FastAPI/Pydantic 版本：不用 include_* 参数，手动剔除 url/input
         errors = [
-            {k: v for k, v in e.items() if k not in ("url", "input")}
+            {k: v for k, v in e.items() if k not in ("url", "input", "ctx")}
             for e in exc.errors()
         ]
         return _error_response(

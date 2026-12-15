@@ -58,11 +58,17 @@ def _resolve(path: str) -> Path:
     if not path:
         return SANDBOX
     p = Path(path)
-    if p.is_absolute() or ".." in p.parts:
+    if ":" in path or p.root or ".." in p.parts:
         raise ValueError(f"路径越界（仅允许沙箱内相对路径）: {path}")
     resolved = (SANDBOX / p).resolve()
     if resolved != SANDBOX and SANDBOX not in resolved.parents:
         raise ValueError(f"路径越界: {path}")
+    for part in (*p.parts, *resolved.relative_to(SANDBOX).parts):
+        name = part.casefold().rstrip(" .")
+        if name in {".git", ".env"} or name.startswith(".env."):
+            raise ValueError("禁止访问受保护路径")
+    if resolved.is_file() and resolved.stat().st_nlink > 1:
+        raise ValueError("拒绝多重硬链接文件")
     return resolved
 
 
@@ -97,14 +103,15 @@ def handle_tools_call(params: dict) -> dict:
             items = sorted(
                 (f"{p.relative_to(SANDBOX).as_posix()}/" if p.is_dir()
                  else p.relative_to(SANDBOX).as_posix())
-                for p in root.iterdir())
+                for p in root.iterdir() if not (p.is_symlink() or p.is_junction()))
             return _tool_result("\n".join(items) or "(空目录)")
         if name == "read_text":
             path = str(args.get("path", ""))
             f = _resolve(path)
             if not f.is_file():
                 return _tool_error(f"文件不存在: {path}")
-            data = f.read_bytes()
+            with f.open("rb") as stream:
+                data = stream.read(MAX_READ + 1)
             if len(data) > MAX_READ:
                 return _tool_error(f"文件超过 64KB 上限: {path}")
             return _tool_result(data.decode("utf-8", "replace"))
