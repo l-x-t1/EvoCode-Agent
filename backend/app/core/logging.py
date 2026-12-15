@@ -15,19 +15,35 @@ import sys
 from app.core.config import Settings
 
 _SENSITIVE_PATTERN = re.compile(
-    r"(GLM_API_KEY|MASTER_KEY|API_KEY|Authorization)\s*[=:]\s*(?!\*\*\*)(?P<secret>[^\s,&\"]+)",
-    re.IGNORECASE,
+    r"""(?i)(?<![\w-])([\w-]*(?:api[_-]?key|master_key|authorization|password|secret|access_token)["']?\s*[=:]\s*["']?)(?:bearer\s+)?[^\s,&"']+"""
 )
+
+
+def redact(value):
+    if isinstance(value, dict):
+        return {k: "***" if re.search(r"(?i)(api[_-]?key|master_key|authorization|password|secret|access_token)$", k)
+                else redact(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact(v) for v in value]
+    if isinstance(value, str):
+        value = re.sub(r"(://)[^/\s@]+@", r"\1***@", value)
+        return _SENSITIVE_PATTERN.sub(r"\1***", value)
+    return value
+
+
+class SafeFormatter(logging.Formatter):
+    def format(self, record):
+        return redact(super().format(record))
 
 
 class SensitiveFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             original = record.getMessage()
-            if original and _SENSITIVE_PATTERN.search(original):
+            if original != redact(original):
                 # 仅在命中敏感模式时改写，并清空 args，
                 # 避免「已格式化 msg + 残留 args」导致二次取值时 % 格式化错乱
-                record.msg = _SENSITIVE_PATTERN.sub(lambda m: f"{m.group(1)}=***", original)
+                record.msg = redact(original)
                 record.args = None
         except Exception:  # noqa: BLE001 - 过滤器绝不能影响业务
             pass
@@ -43,7 +59,7 @@ class JsonFormatter(logging.Formatter):
             "msg": record.getMessage(),
         }
         if record.exc_info:
-            payload["exc"] = self.formatException(record.exc_info)
+            payload["exc"] = redact(self.formatException(record.exc_info))
         return json.dumps(payload, ensure_ascii=False)
 
 
@@ -56,7 +72,7 @@ def setup_logging(settings: Settings) -> None:
     handler.addFilter(SensitiveFilter())
     if settings.is_dev:
         handler.setFormatter(
-            logging.Formatter("%(asctime)s %(levelname)-7s %(name)s | %(message)s", "%H:%M:%S")
+            SafeFormatter("%(asctime)s %(levelname)-7s %(name)s | %(message)s", "%H:%M:%S")
         )
     else:
         handler.setFormatter(JsonFormatter())

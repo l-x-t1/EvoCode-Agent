@@ -36,20 +36,22 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:  #应用启动和关闭�
     init_redis(settings)
     logger.info("%s v%s 启动（env=%s）", settings.APP_NAME, settings.APP_VERSION, settings.ENV)
     # B3：服务重启恢复——重扫非终态 run 继续推进（LLM 未配置时如实告警不驱动）
-    import asyncio
+    from app.agents import orchestrator
 
-    from app.agents.orchestrator import get_orchestrator
-
-    async def _recover() -> None:
-        await asyncio.sleep(2)  # 等待依赖就绪
-        await get_orchestrator().recover_on_startup()
-
-    recovery_task = asyncio.create_task(_recover())
-    yield   #上面是应用启动时，下面是应用关闭时执行
-    recovery_task.cancel()
-    await close_redis()
-    await dispose_engine()
-    logger.info("应用已关闭，连接已释放")
+    try:
+        # Finish the scan before accepting traffic: a newly approved in-flight
+        # operation must never be mistaken for a pre-restart interruption.
+        await orchestrator.get_orchestrator().recover_on_startup()
+    except Exception as exc:
+        logger.warning("启动恢复失败 %s，检查数据库就绪状态", type(exc).__name__)
+    try:
+        yield
+    finally:
+        await orchestrator.get_orchestrator().shutdown()
+        orchestrator._orchestrator = None
+        await close_redis()
+        await dispose_engine()
+        logger.info("应用已关闭，连接已释放")
 
 
 def create_app() -> FastAPI:       #负责创建和组装 FastAPI 应用
@@ -85,8 +87,12 @@ def create_app() -> FastAPI:       #负责创建和组装 FastAPI 应用
         import time as _time
 
         start = _time.perf_counter()
-        response = await call_next(request)
-        record_request_latency(int((_time.perf_counter() - start) * 1000))
+        status = 500
+        try:
+            response = await call_next(request)
+            status = response.status_code
+        finally:
+            record_request_latency(int((_time.perf_counter() - start) * 1000), status)
         return response
 
     register_exception_handlers(app)
