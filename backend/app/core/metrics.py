@@ -13,7 +13,10 @@ _last_request_latency_ms: int = 0
 _last_request_at: float = 0.0
 
 
-def record_request_latency(latency_ms: int) -> None:
+def record_request_latency(latency_ms: int, status: int = 200) -> None:
+    global _requests, _errors
+    _requests += 1
+    _errors += int(status >= 400)
     global _last_request_latency_ms, _last_request_at
     _last_request_latency_ms = max(0, latency_ms)
     _last_request_at = time.perf_counter()
@@ -21,3 +24,16 @@ def record_request_latency(latency_ms: int) -> None:
 
 def last_request_latency_ms() -> int:
     return _last_request_latency_ms
+
+
+_requests = _errors = _streams = 0
+
+
+def stream_delta(change):
+    global _streams
+    _streams += change
+
+
+def snapshot():
+    return {"requests": _requests, "errorRate": _errors / _requests if _requests else None,
+            "sseConnections": _streams, "latencyMs": _last_request_latency_ms}

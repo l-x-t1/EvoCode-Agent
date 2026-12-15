@@ -24,7 +24,7 @@ router = APIRouter(prefix="/multimodal", tags=["multimodal"])
 
 class ImageIn(BaseModel):
     filename: str = Field(min_length=1, max_length=255)
-    dataBase64: str = Field(min_length=1)
+    dataBase64: str = Field(min_length=1, max_length=7000000)
     mime: str = Field(min_length=1, max_length=64)
 
 
@@ -78,6 +78,10 @@ async def ocr_and_index(body: OcrAndIndexIn, _: AsyncSession = Depends(get_db)) 
                            status_code=422)
     rag = get_rag_service()
     doc_id = body.docId or body.filename.rsplit(".", 1)[0]
+    if not doc_id.strip() or any(s in doc_id for s in ("/", "\\", ":", "\0")) or len(doc_id) > 160:
+        raise BizException(ErrorCode.INVALID_REQUEST, "图片文档标识无效", status_code=422)
+    if doc_id + ".ocr" in rag.store.doc_ids():
+        raise BizException(ErrorCode.CONFLICT, "已有同名 OCR 文档，请更名或移除旧版本", status_code=409)
     content = f"# {body.filename}（OCR）\n\n" + result.text
     import_result = await rag.import_document(f"{doc_id}.ocr.md", content.encode("utf-8"))
     return {"ocr": {"text": result.text, "regions": result.regions,
