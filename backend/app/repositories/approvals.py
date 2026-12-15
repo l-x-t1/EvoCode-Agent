@@ -12,7 +12,7 @@ from app.repositories.base import BaseRepository
 class ApprovalsRepository(BaseRepository):
     async def get_approval(self, approval_id: str) -> Approval | None:
         return (await self.session.execute(
-            select(Approval).where(Approval.id == approval_id)
+            select(Approval).where(Approval.id == approval_id).with_for_update()
         )).scalar_one_or_none()
 
     async def list_approvals(

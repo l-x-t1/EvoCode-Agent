@@ -83,6 +83,8 @@ def _build_sections(parsed: ParsedDocument) -> list[dict]:
         elif block.type == "table":
             serialized = _table_to_text(block.rows)
             label = (block.text or "").strip() or None  # xlsx sheet 名提示
+            if label and cur and label != cur["title"]:
+                flush()
             if cur is None:
                 cur = {"title": None, "page": block.page, "texts": []}
             elif cur["title"] is None and block.page is not None and cur["page"] != block.page:
@@ -172,6 +174,8 @@ def chunk_document(
                         "section": section["title"],
                         "page": section["page"],
                         "doc_title": parsed.title,
+                        "filename": parsed.filename,
+                        "images": [img for img in parsed.images if img.get("page") == section["page"]],
                     },
                 )
             )

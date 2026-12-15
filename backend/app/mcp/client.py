@@ -47,15 +47,20 @@ class McpStdioClient:
 
     # ---------------------------------------------------------------- 进程与帧
     async def _ensure_proc(self) -> asyncio.subprocess.Process:
-        if self._proc is not None and self._proc.returncode is None:
+        if self._proc is not None:
+            if self._proc.returncode is not None:
+                raise McpConnectionError("MCP Server 已退出")
             return self._proc
+        import shutil
+        if not shutil.which(self._command):
+            raise McpConnectionError("MCP Server 无法启动，找不到可执行文件")
         try:
             self._proc = await asyncio.create_subprocess_exec(
                 self._command, *self._args,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
-                env=self._env,
+                env=self._env, limit=512 * 1024,
             )
         except (OSError, ValueError) as exc:
             raise McpConnectionError(f"MCP Server 无法启动: {self._command}（{exc}）") from exc
@@ -77,6 +82,8 @@ class McpStdioClient:
             raise McpConnectionError("MCP Server 未启动")
         try:
             raw = await asyncio.wait_for(proc.stdout.readline(), timeout=self._timeout)
+        except ValueError as exc:
+            raise McpConnectionError("消息过长") from exc
         except asyncio.TimeoutError as exc:
             raise McpConnectionError(f"MCP Server 响应超时（>{self._timeout}s）") from exc
         if not raw:
