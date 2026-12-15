@@ -124,3 +124,43 @@ def test_extract_json_block_variants():
     assert extract_json_block('{"steps": [1, 2]}') == {"steps": [1, 2]}
     with pytest.raises(ValueError):
         extract_json_block("完全不是 JSON")
+
+
+async def test_transient_retry_and_safe_metadata(monkeypatch):
+    from app.core.config import get_settings
+    monkeypatch.setattr(get_settings(), "LLM_MAX_RETRIES", 1)
+    calls = []
+
+    async def respond(request):
+        calls.append(request.url.path)
+        if len(calls) == 1:
+            return httpx.Response(503)
+        return httpx.Response(200, json={**_ok_body(), "id": "response-1"})
+
+    client = _client(httpx.MockTransport(respond))
+    result = await client.chat([LLMMessage("user", "ping")])
+    assert calls == ["/api/paas/v4/chat/completions"] * 2
+    assert client.provider == "injected" and result.attempts == 2
+    assert result.usage_reported and result.http_status == 200 and result.request_id == "response-1"
+
+
+@pytest.mark.parametrize("status,category", [(401, "auth"), (400, "request"), (200, "response")])
+async def test_no_retry_or_error_body_leak(status, category):
+    calls = []
+
+    async def respond(request):
+        calls.append(1)
+        return httpx.Response(status, text="private sentinel")
+
+    with pytest.raises(BizException) as caught:
+        await _client(httpx.MockTransport(respond)).chat([LLMMessage("user", "ping")])
+    assert calls == [1] and caught.value.details["category"] == category
+    assert "sentinel" not in str(caught.value) + str(caught.value.details)
+
+
+def test_unbalanced_braces_inside_generated_source():
+    value = {"args": {"content": "print('}')"}}
+    assert extract_json_block(json.dumps(value)) == value
+    with pytest.raises(ValueError) as caught:
+        extract_json_block("private sentinel")
+    assert "sentinel" not in str(caught.value)

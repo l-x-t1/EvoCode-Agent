@@ -109,8 +109,11 @@ async def test_timeout_raises(tmp_path):
     )
     client = McpStdioClient(command=sys.executable, args=[str(server)],
                             env={"PYTHONIOENCODING": "utf-8"}, timeout=1.0)
-    with pytest.raises(McpConnectionError, match="超时"):
-        await client.initialize()
+    try:
+        with pytest.raises(McpConnectionError, match="超时"):
+            await client.initialize()
+    finally:
+        await client.close()
 
 
 async def test_server_crash_surfaced(tmp_path):
@@ -130,5 +133,24 @@ async def test_server_crash_surfaced(tmp_path):
     )
     client = McpStdioClient(command=sys.executable, args=[str(server)],
                             env={"PYTHONIOENCODING": "utf-8"}, timeout=5.0)
-    with pytest.raises(McpConnectionError, match="退出"):
-        await client.list_tools()
+    try:
+        with pytest.raises(McpConnectionError, match="退出"):
+            await client.list_tools()
+    finally:
+        await client.close()
+
+
+async def test_read_rejects_protected_and_linked_files(tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    source = tmp_path / "outside.txt"
+    source.write_text("private", encoding="utf8")
+    (root / "alias.txt").hardlink_to(source)
+    (root / ".env").write_text("private", encoding="utf8")
+    client = _client(root)
+    try:
+        for name in [".env", "alias.txt"]:
+            result = await client.call_tool("read_text", {"path": name})
+            assert result["isError"] and "private" not in str(result)
+    finally:
+        await client.close()

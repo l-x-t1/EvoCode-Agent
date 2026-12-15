@@ -66,6 +66,10 @@ class FakeLLM(BaseLLMClient):
 
 
 def resp(obj) -> LLMResponse:
+    if isinstance(obj, dict) and "steps" in obj:
+        for step in obj["steps"]:
+            step.setdefault("tools", [])
+            step.setdefault("expected", step["title"])
     content = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)
     return LLMResponse(content=content, model="glm-5.3",
                        prompt_tokens=10, completion_tokens=5, latency_ms=1)
@@ -160,6 +164,14 @@ async def test_full_flow_with_approval_resume(deps_available: bool):
         apv.resolved_at = dt.now(tz.utc)
         await session.commit()
     await orch.resume_after_approval(apv_id, "approved")
+    await asyncio.wait_for(orch._tasks[run_id], timeout=15)
+    async with factory() as session:
+        tests = (await session.execute(select(Approval).where(
+            Approval.run_id == run_id, Approval.status == "pending"))).scalar_one()
+        assert tests.tool == "workspace.run_tests"
+        tests.status = "approved"
+        await session.commit()
+    await orch.resume_after_approval(tests.id, "approved")
     run = await _wait_terminal(run_id)
     assert str(getattr(run.status, "value", run.status)) == "completed"
     assert run.replan_count == 0

@@ -384,16 +384,8 @@ async def test_s9_restart_recovery_and_snapshot_rebuild(deps_available: bool):
         pytest.skip("PG/Redis 未启动")
     task_id, run_id = await mk_run_direct(title="S9 重启恢复", log_count=2,
                                           with_plan=("done", "pending"))
-    # 清理历史遗留的非终态 run（只置终态，不删数据），避免恢复扫描驱动无关 run
     factory = get_session_factory()
     async with factory() as session:
-        stale = list((await session.execute(
-            select(AgentRun).where(AgentRun.status.not_in(TaskStatus.terminal()),
-                                   AgentRun.id != run_id)
-        )).scalars().all())
-        for r in stale:
-            r.status = TaskStatus.CANCELLED
-            r.finished_at = datetime.now(timezone.utc)
         # 本 run 造 v1 初始快照（模拟重启前已有上下文历史）
         from app.context.manager import ContextManager
 
@@ -407,7 +399,7 @@ async def test_s9_restart_recovery_and_snapshot_rebuild(deps_available: bool):
         resp({"action": "done", "summary": "重启后继续完成剩余步骤"}),
         resp({"verdict": "pass", "summary": "恢复后复核通过"}),
     ]) as orch:
-        await orch.recover_on_startup()
+        await orch.recover_on_startup(run_id=run_id)
         run = await wait_terminal(run_id)
         assert str(getattr(run.status, "value", run.status)) == "completed"
         assert run.replan_count == 0
@@ -450,6 +442,12 @@ async def test_s10_skill_rollback_end_to_end(app_client: AsyncClient, deps_avail
     assert rolled["content"] == "稳定版本内容"
     events = (await app_client.get("/api/v1/skills/events?skillId=" + skill_id)).json()["items"]
     assert any(e["type"] == "rolled_back" for e in events)
+    async with OrchestratorPatch([_plan_response(["复用回滚版本"]),
+                                  resp({"action": "done"}), resp({"verdict": "pass"})]) as orch:
+        task = (await app_client.post("/api/v1/tasks", json={"title": slug, "skillIds": [skill_id]})).json()
+        await wait_terminal(await wait_run_created(app_client, task["id"]))
+        prompt = orch.fake.calls[1][1].content
+        assert "稳定版本内容" in prompt and "被改坏的内容" not in prompt and "1.1.1" in prompt
 
 
 # ── S11 RAG 导入→检索→引用 ────────────────────────────
@@ -526,6 +524,21 @@ async def test_s12_compression_threshold(app_client: AsyncClient, deps_available
                 .order_by(ContextSnapshot.version.asc())
             )).scalars().all())
             assert [(r.version, r.is_current) for r in rows] == [(1, False), (2, True)]
+        base = f"/api/v1/context/sessions/{run_id}/snapshots"
+        assert (await app_client.post(base + "/" + rows[0].id + "/restore")).status_code == 409
+        async with factory() as session:
+            (await session.get(AgentRun, run_id)).status = TaskStatus.COMPLETED
+            await session.commit()
+        for version, source in enumerate(rows, 3):
+            assert (await app_client.post(base + "/" + source.id + "/restore")).status_code == 200
+            chain = (await app_client.get(base)).json()["items"]
+            assert len(chain) == version and chain[-1]["current"]
+            assert sum(s["current"] for s in chain) == 1
+            async with factory() as session:
+                window = await ContextManager(session).assemble(await session.get(AgentRun, run_id),
+                                                                await session.get(AgentTask, task_id))
+                assert window.compressed_text == (source.summary or "")
+                assert "S12 压缩" in window.system_text
     finally:
         async with factory() as session:
             row = (await session.execute(
@@ -589,6 +602,8 @@ async def test_s13_skill_self_evolution_loop(app_client: AsyncClient, deps_avail
         await session.commit()
     assert cand.kind == "revise" and cand.skillId == skill_id
     assert cand.status == "pending"
+    async with factory() as session:
+        assert (await session.get(SkillModel, skill_id)).current_version == "0.1.0"
     assert cand.evaluation is not None
     assert cand.evaluation.suite == "structure-v1"
     assert cand.evaluation.after > cand.evaluation.before >= 0.0
@@ -615,6 +630,7 @@ async def test_s13_skill_self_evolution_loop(app_client: AsyncClient, deps_avail
         assert str(getattr(run2.status, "value", run2.status)) == "completed"
         detail2 = (await app_client.get(f"/api/v1/tasks/{r3.json()['id']}")).json()
         assert skill_id in (detail2.get("skillIds") or [])
+        assert "0.1.1" in orch.fake.calls[1][1].content
 
 
 
@@ -696,3 +712,101 @@ async def test_s14_rag_answer_citation_and_refusal(app_client: AsyncClient, deps
     finally:
         settings.RAG_DATA_DIR, settings.RAG_VECTOR_STORE = old_dir, old_backend
         reset_rag_service()
+
+
+async def test_s15_code_repair_and_real_pytest(app_client):
+    """Real controlled workspace, child pytest, false pass veto, approval and REST replay."""
+    from pathlib import Path
+    def tool(name, **args):
+        return resp({"action": "tool", "server": "workspace", "tool": name, "args": args})
+    done = resp({"action": "done"})
+    verdict = resp({"verdict": "pass", "summary": "review"})
+    async with OrchestratorPatch([
+        _plan_response(["创建测试并运行"]),
+        tool("write_file", path="test_sum.py", content="def test_sum():\n    assert 2+2 == 5\n"),
+        tool("read_file", path="test_sum.py"), tool("run_tests"), done, verdict,
+        _plan_response(["修复断言并重新测试"]),
+        tool("write_file", path="test_sum.py", content="def test_sum():\n    assert 2+2 == 4\n"),
+        tool("run_tests"), done, verdict,
+    ]) as orch:
+        task = (await app_client.post("/api/v1/tasks", json={"title": "S15 验收求和测试"})).json()
+        rid = await wait_run_created(app_client, task["id"])
+        for expected in ["write_file", "run_tests"] * 2:
+            for _ in range(150):
+                pending = (await app_client.get("/api/v1/approvals")).json()["items"]
+                approval = next((a for a in pending if a["runId"] == rid), None)
+                if approval:
+                    break
+                await asyncio.sleep(.1)
+            assert approval and approval["tool"] == "workspace." + expected
+            assert (await app_client.post("/api/v1/approvals/" + approval["id"],
+                                          json={"decision": "approved"})).status_code == 200
+        run = await wait_terminal(rid)
+        assert run.status == "completed" and run.replan_count == 1
+        assert "assert 2+2 == 5" in orch.fake.calls[3][1].content
+        assert "最近测试未通过" in orch.fake.calls[6][1].content
+        assert "2+2 == 4" in (Path(get_settings().WORKSPACE_BASE) / task["id"] / "test_sum.py").read_text()
+        base = "/api/v1/runs/" + rid
+        tests = (await app_client.get(base + "/tests")).json()["items"]
+        assert [(t["failed"], t["passed"]) for t in tests] == [(1, 0), (0, 1)]
+        assert [t["exitCode"] for t in tests] == [1, 0]
+        assert all(t["command"][:3] == ["python", "-m", "pytest"] for t in tests)
+        evidence = await events_of(rid)
+        reviews = [e.payload for e in evidence if e.event_type == "review.completed"]
+        assert reviews[0]["modelVerdict"] == "pass" and reviews[0]["verdict"] == "fail"
+        assert reviews[1]["verdict"] == "pass"
+        assert all(e.payload["provider"] == "injected" for e in evidence if e.event_type == "model.completed")
+        assert "2+2 == 4" in orch.fake.calls[-1][1].content
+        from scripts.real_llm import verify
+        stream = (await app_client.get(base + "/events")).json()["items"]
+        assert verify("repair", stream, Path(get_settings().WORKSPACE_BASE) / task["id"]) == "MOCK"
+        files = [d["files"][0] for d in (await app_client.get(base + "/diffs")).json()["items"]]
+        assert [f["change"] for f in files] == ["added", "modified"]
+        assert "-    assert 2+2 == 5" in files[1]["patch"]
+        assert any(e.event_type == "run.report" for e in await events_of(rid))
+        assert (await app_client.get("/api/v1/eval/metrics")).json()["modelCalls"] >= 11
+        assert (await app_client.get("/api/v1/runs")).json()["total"] >= 1
+
+    async with OrchestratorPatch([_plan_response(["复查"]), done, verdict]) as orch:
+        follow = await app_client.post("/api/v1/tasks/" + task["id"] + "/messages",
+                                       json={"content": "保留求和断言并复查"})
+        assert follow.status_code == 200
+        next_id = await wait_run_created(app_client, task["id"])
+        assert next_id != rid and (await wait_terminal(next_id)).status == "completed"
+        assert "保留求和断言并复查" in orch.fake.calls[0][1].content
+
+
+async def test_s16_mcp_registry(app_client):
+    from app.models.misc import Setting
+    factory = get_session_factory()
+    base = "/api/v1/settings/mcp"
+    server = {"id": "local", "commandOrUrl": "builtin:filesystem", "enabled": True}
+    try:
+        assert (await app_client.put(base, json={"servers": [server]})).status_code == 200
+        discovered = (await app_client.post(base + "/local/discover")).json()
+        echo = next(t for t in discovered["tools"] if t["name"] == "echo")
+        assert echo["inputSchema"]["required"] == ["text"]
+        assert (await app_client.post(base + "/local/call",
+                                      json={"name": "echo", "args": {"text": 42}})).status_code == 422
+        async with OrchestratorPatch([
+            _plan_response(["MCP 验收"]),
+            resp({"action": "tool", "server": "local", "tool": "echo", "args": {"text": "MCP_OK"}}),
+            resp({"action": "done"}), resp({"verdict": "pass"}),
+        ]) as orch:
+            r = await app_client.post("/api/v1/tasks", json={"title": "S16 MCP 回显"})
+            rid = await wait_run_created(app_client, r.json()["id"])
+            await wait_suspended(rid)
+            pending = (await app_client.get("/api/v1/approvals")).json()["items"]
+            apv = next(a for a in pending if a["runId"] == rid)
+            await app_client.post("/api/v1/approvals/" + apv["id"], json={"decision": "approved"})
+            assert (await wait_terminal(rid)).status == "completed"
+            assert "local.echo" in orch.fake.calls[0][0].content
+            assert "MCP_OK" in orch.fake.calls[2][1].content
+            logs = await events_of(rid)
+            assert any(e.event_type == "tool.call.completed" and e.payload["summary"] == "MCP_OK" for e in logs)
+    finally:
+        async with factory() as session:
+            row = await session.scalar(select(Setting).where(Setting.key == "mcp"))
+            if row and row.value["servers"][0]["id"] == "local":
+                await session.delete(row)
+                await session.commit()
