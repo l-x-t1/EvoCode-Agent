@@ -47,7 +47,11 @@ REPLANNER_SYSTEM = """你是 EvoCode Agent 的 Replanner。之前的执行失败
 def tool_catalog(registry: ToolRegistry) -> str:
     lines = []
     from app.core.config import get_settings
-    for spec in registry.discover():
+    scope = get_settings().AGENT_WRITE_PATHS
+    if scope is not None:
+        lines.append("授权边界：禁止删除文件或创建目录，只有这些路径允许申请写入：" + json.dumps(scope, ensure_ascii=False))
+    from app.llm.structured import available_tools
+    for spec in available_tools(registry):
         if spec.full_name == "workspace.run_tests" and get_settings().AGENT_FULL_TESTS_ONLY:
             lines.append("- workspace.run_tests [gated] 运行所有 pytest 测试，唯一允许参数为 {}")
             continue
@@ -94,8 +98,9 @@ def reviewer_user_message(
         parts.append("工具证据（从旧到新，同一文件或测试以最新一次为准）：")
         for r in tool_results[-10:]:
             parts.append(f"- {json.dumps(r, ensure_ascii=False)[:4500]}")
-    if tool_results and tool_results[-1].get("tool") == "workspace.run_tests":
-        parts.append("当前版本最终测试证据：" + str(tool_results[-1].get("result", ""))[-2000:])
+    latest = next((r for r in reversed(tool_results) if r.get("tool") == "workspace.run_tests"), None)
+    if latest:
+        parts.append("最近一次实际测试记录：" + str(latest.get("result", ""))[-2000:])
     return "\n".join(parts)
 
 

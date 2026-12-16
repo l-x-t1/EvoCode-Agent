@@ -76,6 +76,7 @@ class Settings(BaseSettings):
     LLM_TIMEOUT_SECONDS: int = Field(default=60, gt=0)
     LLM_MAX_RETRIES: int = Field(default=2, ge=0, le=4)
     AGENT_FULL_TESTS_ONLY: bool = False
+    AGENT_WRITE_PATHS: list[str] | None = None  # optional exact paths, disables deletions
     AGENT_MAX_MODEL_CALLS: int = Field(default=40, ge=1, le=200)
     LLM_TEMPERATURE: float = 0.2
     LLM_MAX_TOKENS: int = 4096

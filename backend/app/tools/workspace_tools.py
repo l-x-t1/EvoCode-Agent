@@ -294,10 +294,16 @@ _WRITE_SPEC = ToolSpec(
 async def _write_file(ctx: ToolContext, args: dict) -> ToolResult:
     args = validate_args(_WRITE_SPEC, args)
     path = args["path"]
+    scope = get_settings().AGENT_WRITE_PATHS
+    if scope is not None and (path not in scope or args.get("create_dirs")):
+        raise ToolArgError("写入超出指定文件范围")
     content = args["content"]
     create_dirs = args.get("create_dirs", False)
 
     resolved = _guard(ctx).resolve(ctx.workspace, path)
+    if scope is not None and (resolved.relative_to(ctx.workspace.resolve()).as_posix() != path
+                              or (resolved.exists() and resolved.stat().st_nlink > 1)):
+        raise ToolArgError("受限文件不允许使用路径别名或链接")
     parent = resolved.parent
     if not parent.exists():
         if not create_dirs:
@@ -424,6 +430,8 @@ async def _run_tests(ctx: ToolContext, args: dict) -> ToolResult:
 
 async def _delete_file(ctx: ToolContext, args: dict) -> ToolResult:
     validate_args(_DELETE_SPEC, args)
+    if get_settings().AGENT_WRITE_PATHS is not None:
+        raise ToolArgError("受限写入模式禁止删除")
     path = args["path"]
     target = _guard(ctx).resolve(ctx.workspace, path)
     if (not target.is_file() or target.stat().st_size > 100_000
